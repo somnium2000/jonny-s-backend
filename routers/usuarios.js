@@ -2367,7 +2367,6 @@ router.post('/usuarios/v2/generate', checkPermission(USUARIOS_CREATE_PERMISSIONS
 });
 
 router.post('/usuarios/v2/reset-password/:id_usuario', checkPermission(USUARIOS_RESET_PASSWORD_PERMISSIONS), async (req, res) => {
-  let client = null;
   try {
     const idUsuario = v2ParsePositiveInt(req.params.id_usuario);
     if (!idUsuario) {
@@ -2383,48 +2382,63 @@ router.post('/usuarios/v2/reset-password/:id_usuario', checkPermission(USUARIOS_
       });
     }
 
-    client = await pool.connect();
-    await client.query('BEGIN');
-
-    const lockResult = await client.query(
-      'SELECT id_usuario FROM usuarios WHERE id_usuario = $1 LIMIT 1 FOR UPDATE',
-      [idUsuario]
-    );
-    if (lockResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: true, message: 'Usuario no encontrado' });
-    }
-
-    const currentUser = await v2FetchUsuarioById(idUsuario, client);
-    if (!currentUser) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: true, message: 'Usuario no encontrado' });
-    }
-
-    const temporaryPassword = await v2GenerateTemporaryPassword();
-    const passwordForStorage = await v2BuildPasswordForStorage(temporaryPassword, client);
     const capabilities = await v2GetCapabilities();
+    const client = await pool.connect();
+    let reset;
+    let rollbackError;
+    try {
+      await client.query('BEGIN');
 
-    const setParts = ['clave = $1'];
-    const values = [passwordForStorage];
+      const lockResult = await client.query(
+        'SELECT id_usuario FROM usuarios WHERE id_usuario = $1 LIMIT 1 FOR UPDATE',
+        [idUsuario]
+      );
+      if (lockResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: true, message: 'Usuario no encontrado' });
+      }
 
-    if (capabilities.mustChangePasswordField) {
-      setParts.push(`${capabilities.mustChangePasswordField} = TRUE`);
+      const currentUser = await v2FetchUsuarioById(idUsuario, client);
+      if (!currentUser) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: true, message: 'Usuario no encontrado' });
+      }
+
+      const temporaryPassword = await v2GenerateTemporaryPassword();
+      const passwordForStorage = await v2BuildPasswordForStorage(temporaryPassword, client);
+
+      const setParts = ['clave = $1'];
+      const values = [passwordForStorage];
+
+      if (capabilities.mustChangePasswordField) {
+        setParts.push(`${capabilities.mustChangePasswordField} = TRUE`);
+      }
+
+      values.push(idUsuario);
+
+      const updateResult = await client.query(
+        `UPDATE usuarios SET ${setParts.join(', ')} WHERE id_usuario = $${values.length}`,
+        values
+      );
+      if (updateResult.rowCount !== 1) {
+        throw new Error('No se pudo actualizar la contrasena temporal');
+      }
+
+      const closedSessions = await closeAllUserSessions(idUsuario, 'password_reset', client);
+      await client.query('COMMIT');
+      reset = { currentUser, temporaryPassword, closedSessions };
+    } catch (error) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (err) {
+        rollbackError = err;
+      }
+      throw error;
+    } finally {
+      client.release(rollbackError);
     }
 
-    values.push(idUsuario);
-
-    const updateResult = await client.query(
-      `UPDATE usuarios SET ${setParts.join(', ')} WHERE id_usuario = $${values.length}`,
-      values
-    );
-    if (updateResult.rowCount !== 1) {
-      throw new Error('No se pudo actualizar la contrasena temporal');
-    }
-
-    const closedSessions = await closeAllUserSessions(idUsuario, 'password_reset', client);
-    await client.query('COMMIT');
-
+    const { currentUser, temporaryPassword, closedSessions } = reset;
     const emailNotification = await v2SendTemporaryPasswordEmail({
       idUsuario: currentUser?.id_usuario,
       username: currentUser?.nombre_usuario,
@@ -2447,12 +2461,7 @@ router.post('/usuarios/v2/reset-password/:id_usuario', checkPermission(USUARIOS_
     res.set('Cache-Control', 'no-store');
     return res.status(200).json(responsePayload);
   } catch (err) {
-    if (client) {
-      try { await client.query('ROLLBACK'); } catch {}
-    }
     console.error('Error en /usuarios/v2/reset-password/:id_usuario:', err.message);
     return res.status(500).json({ error: true, message: 'Error interno del servidor' });
-  } finally {
-    if (client) client.release();
   }
 });
