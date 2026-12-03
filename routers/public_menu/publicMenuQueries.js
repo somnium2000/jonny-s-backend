@@ -757,6 +757,45 @@ export const acquirePublicOrderIdempotencyLockQuery = async (client, { idCliente
   );
 };
 
+export const hasClosedPublicOrderAttemptQuery = async (client, { idCliente, idempotencyKey }) => {
+  const { rows } = await client.query(
+    `
+      SELECT 1
+      FROM public.public_menu_intentos_cerrados
+      WHERE id_cliente = $1 AND idempotency_key = $2;
+    `,
+    [idCliente, idempotencyKey]
+  );
+  return rows.length > 0;
+};
+
+export const insertClosedPublicOrderAttemptQuery = async (client, { idCliente, idempotencyKey }) => {
+  await client.query(
+    `
+      INSERT INTO public.public_menu_intentos_cerrados (id_cliente, idempotency_key)
+      VALUES ($1, $2)
+      ON CONFLICT (id_cliente, idempotency_key) DO NOTHING;
+    `,
+    [idCliente, idempotencyKey]
+  );
+};
+
+// El POST histórico también puede encontrar marcadores parciales u órdenes de origen nulo.
+export const hasPossiblePublicOrderMatchQuery = async (client, { idCliente, idempotencyKey }) => {
+  const { rows } = await client.query(
+    `
+      SELECT 1
+      FROM pedidos p
+      WHERE p.id_cliente = $1
+        AND COALESCE(p.origen_pedido, 'MENU') = 'MENU'
+        AND p.descripcion_pedido ILIKE $2
+      LIMIT 1;
+    `,
+    [idCliente, `%idem:${idempotencyKey}%`]
+  );
+  return rows.length > 0;
+};
+
 // Busca un pedido ya creado con la misma llave de idempotencia para devolver respuesta estable en reintentos.
 export const fetchPedidoByIdempotencyKeyQuery = async (
   client,
@@ -791,6 +830,56 @@ export const fetchPedidoByIdempotencyKeyQuery = async (
 
   return result.rows[0] || null;
 };
+
+// La descripción creada por el menú comienza con [origen] pedido web, con origen de 1 a 60 caracteres.
+// Si hay más de una cabecera plausible, la descripción no permite identificar la llave con certeza.
+// Como en Ventas, el código vigente del control de pago tiene precedencia sobre el estado legacy.
+const fetchPublicOrderExactMatchesQuery = async (db, { idCliente, idSucursal, idempotencyKey }) => {
+  const scopedToBranch = idSucursal !== null;
+  const marker = `idem:${idempotencyKey}`;
+  const params = scopedToBranch ? [idCliente, idSucursal, marker] : [idCliente, marker];
+  const originCondition = scopedToBranch ? "p.origen_pedido = 'MENU'" : "COALESCE(p.origen_pedido, 'MENU') = 'MENU'";
+  const { rows } = await db.query(
+    `
+      SELECT p.id_pedido, p.total, ep.descripcion AS estado,
+        CASE WHEN pago.codigo IS NULL THEN p.estado_pago::text ELSE pago.codigo END AS estado_pago,
+        marker.ambiguous, p.id_sucursal, p.origen_pedido
+      FROM pedidos p
+      LEFT JOIN estados_pedido ep ON ep.id_estado_pedido = p.id_estado_pedido
+      LEFT JOIN LATERAL (
+        SELECT NULLIF(UPPER(TRIM(cep.codigo)), '') AS codigo
+        FROM public.pedidos_pago_control ppc
+        INNER JOIN public.cat_pedidos_estados_pago cep
+          ON cep.id_estado_pago_pedido = ppc.id_estado_pago_pedido
+        WHERE ppc.id_pedido = p.id_pedido
+        ORDER BY ppc.id_pedido_pago_control DESC
+        LIMIT 1
+      ) pago ON true
+      CROSS JOIN LATERAL (
+        SELECT
+          COUNT(*) > 1 AS ambiguous,
+          BOOL_OR(SPLIT_PART(
+            SUBSTR(p.descripcion_pedido, header.pos + LENGTH('] pedido web | ')), ' | ', 1
+          ) = ${scopedToBranch ? '$3' : '$2'}) AS matches
+        FROM GENERATE_SERIES(3, 62) AS header(pos)
+        WHERE SUBSTR(p.descripcion_pedido, header.pos, LENGTH('] pedido web | ')) = '] pedido web | '
+      ) marker
+      WHERE p.id_cliente = $1
+        ${scopedToBranch ? 'AND p.id_sucursal = $2' : ''}
+        AND ${originCondition}
+        AND LEFT(p.descripcion_pedido, 1) = '['
+        AND marker.matches
+      LIMIT 2;
+    `,
+    params
+  );
+  return rows;
+};
+
+export const fetchPublicOrderRecoveryMatchesQuery = (scope) => fetchPublicOrderExactMatchesQuery(pool, scope);
+
+export const fetchPublicOrderAttemptMatchesQuery = (client, scope) =>
+  fetchPublicOrderExactMatchesQuery(client, { ...scope, idSucursal: null });
 
 // Inserta cabecera de pedido publico y devuelve ID generado.
 export const insertPublicPedidoQuery = async (client, payload, { hasColumnFn = hasColumn } = {}) => {

@@ -12,11 +12,16 @@ import {
   fetchEstadoPedidoRowsQuery,
   fetchPublicActiveSaucesQuery,
   fetchPedidoByIdempotencyKeyQuery,
+  fetchPublicOrderAttemptMatchesQuery,
+  fetchPublicOrderRecoveryMatchesQuery,
   fetchPublicBranchAvailabilityByIdQuery,
   fetchPublicBranchesQuery,
   fetchPublicMenuExtrasByRecipeIdsQuery,
   fetchRecipeAvailabilityQuery,
   fetchSauceRuleRowsByRecipeIdsQuery,
+  hasClosedPublicOrderAttemptQuery,
+  hasPossiblePublicOrderMatchQuery,
+  insertClosedPublicOrderAttemptQuery,
   insertPublicPedidoDetalleQuery,
   insertPublicPedidoContactoQuery,
   insertPublicPedidoContextoQuery,
@@ -1565,6 +1570,83 @@ export const getPublicCatalogItemDetailService = async ({ idSucursal, idDetalleM
   };
 };
 
+const formatRecoveredPublicOrder = (pedido) => {
+  const idPedido = Number(pedido.id_pedido);
+  return {
+    id_pedido: idPedido,
+    numero_ticket: buildTicketNumber(idPedido),
+    total: pedido.total === null ? null : roundMoney(pedido.total),
+    estado: pedido.estado,
+    estado_pago: pedido.estado_pago
+  };
+};
+
+const beginPublicOrderAttemptTransaction = async (client, scope) => {
+  // Las consultas posteriores al bloqueo deben observar el commit del proceso que lo tenía.
+  await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+  await acquirePublicOrderIdempotencyLockQuery(client, scope);
+};
+
+const assertPublicOrderAttemptOpen = async (client, scope) => {
+  if (await hasClosedPublicOrderAttemptQuery(client, scope)) {
+    throw buildHttpError(409, 'El intento de pedido con esta llave está cerrado.');
+  }
+};
+
+export const recoverPublicOrderService = async ({ idSucursal, idempotencyKey, auth }) => {
+  const idCliente = toPositiveInt(auth?.idCliente);
+  if (!idCliente) {
+    throw buildHttpError(401, 'Sesion de cliente invalida para recuperar el pedido.');
+  }
+
+  const matches = await fetchPublicOrderRecoveryMatchesQuery({ idCliente, idSucursal, idempotencyKey });
+  if (matches.length === 0) return null;
+  if (matches.length > 1 || matches[0].ambiguous) {
+    throw buildHttpError(409, 'La llave coincide con un registro de pedido ambiguo.');
+  }
+
+  return formatRecoveredPublicOrder(matches[0]);
+};
+
+export const closePublicOrderAttemptService = async ({ idSucursal, idempotencyKey, auth }) => {
+  const idCliente = toPositiveInt(auth?.idCliente);
+  if (!idCliente) throw buildHttpError(401, 'Sesión de cliente inválida para cerrar el intento.');
+
+  const scope = { idCliente, idempotencyKey };
+  const receipt = { id_cliente: idCliente, id_sucursal: idSucursal, idempotency_key: idempotencyKey };
+  const client = await pool.connect();
+  try {
+    await beginPublicOrderAttemptTransaction(client, scope);
+    const matches = await fetchPublicOrderAttemptMatchesQuery(client, scope);
+    const [pedido] = matches;
+    if (matches.length > 1 || (pedido && (
+      pedido.ambiguous || pedido.origen_pedido !== 'MENU' || Number(pedido.id_sucursal) !== idSucursal
+    ))) {
+      throw buildHttpError(409, 'No se pudo determinar un único pedido para esa llave en la sucursal solicitada.');
+    }
+
+    if (pedido) {
+      await client.query('COMMIT');
+      return { ...receipt, estado_intento: 'REGISTRADO', pedido: formatRecoveredPublicOrder(pedido) };
+    }
+
+    if (!await hasClosedPublicOrderAttemptQuery(client, scope)) {
+      if (await hasPossiblePublicOrderMatchQuery(client, scope)) {
+        throw buildHttpError(409, 'Existe una coincidencia histórica ambigua para esa llave.');
+      }
+      await insertClosedPublicOrderAttemptQuery(client, scope);
+    }
+
+    await client.query('COMMIT');
+    return { ...receipt, estado_intento: 'CERRADO' };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
 // Servicio: registrar pedido enviado desde el menu publico.
 // Regla: pedido asociado al cliente autenticado (sin usuario fallback).
 export const createPublicOrderService = async ({
@@ -1642,14 +1724,12 @@ export const createPublicOrderService = async ({
 
   // Primera verificacion de idempotencia: responde rapido a reintentos legitimos
   // y bloquea reuse de llave con payload alterado.
+  const attemptScope = { idCliente, idempotencyKey: safeIdempotencyKey };
   {
     const replayClient = await pool.connect();
     try {
-      await replayClient.query('BEGIN');
-      await acquirePublicOrderIdempotencyLockQuery(replayClient, {
-        idCliente,
-        idempotencyKey: safeIdempotencyKey
-      });
+      await beginPublicOrderAttemptTransaction(replayClient, attemptScope);
+      await assertPublicOrderAttemptOpen(replayClient, attemptScope);
 
       const existing = await fetchPedidoByIdempotencyKeyQuery(replayClient, {
         idCliente,
@@ -1692,11 +1772,8 @@ export const createPublicOrderService = async ({
   const tipoEntrega = DELIVERY_TYPE_BY_ORDER_TYPE[tipoPedido] || 'LOCAL';
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    await acquirePublicOrderIdempotencyLockQuery(client, {
-      idCliente,
-      idempotencyKey: safeIdempotencyKey
-    });
+    await beginPublicOrderAttemptTransaction(client, attemptScope);
+    await assertPublicOrderAttemptOpen(client, attemptScope);
 
     // Segunda verificacion en la misma transaccion de escritura para cerrar carrera entre nodos/procesos.
     const existingInWriteTx = await fetchPedidoByIdempotencyKeyQuery(client, {

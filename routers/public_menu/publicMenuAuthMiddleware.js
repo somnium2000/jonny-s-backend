@@ -157,3 +157,7 @@ export const requireAuthenticatedPublicCustomer = [
   },
   touchSessionMiddleware
 ];
+
+export const requireAuthenticatedPublicCustomerForRead = requireAuthenticatedPublicCustomer.filter(
+  (middleware) => middleware !== touchSessionMiddleware
+);

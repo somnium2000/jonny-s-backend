@@ -7,6 +7,7 @@ const PUBLIC_ORDER_TYPES = new Set(['dine-in', 'pickup', 'delivery']);
 const ORDER_TYPES_REQUIRING_TRANSFER_PROOF = new Set(['delivery']);
 const TRANSFER_METHOD_ALIASES = new Set(['transferencia', 'transferencia_bancaria', 'transfer']);
 const CASH_METHOD_ALIASES = new Set(['caja', 'efectivo', 'cash']);
+const MAX_BRANCH_ID = 2147483647;
 const MAX_ORDER_TEXT = Object.freeze({
   ORIGEN: 60,
   IDEMPOTENCY_KEY: 120,
@@ -266,6 +267,23 @@ export const validateItemDetailRequest = (req, res, next) => {
     idSucursal
   };
 
+  return next();
+};
+
+export const validateRecoverOrderBody = (req, res, next) => {
+  const { id_sucursal: branch, idempotency_key: key } = req.body ?? {};
+  const isNumericBranch = typeof branch === 'number' ||
+    (typeof branch === 'string' && branch.length > 0 && !/\D/.test(branch));
+  const idSucursal = isNumericBranch ? toPositiveInt(branch) : null;
+  if (!idSucursal || idSucursal > MAX_BRANCH_ID) {
+    return sendValidationError(req, res, 'id_sucursal es obligatorio y debe ser un entero positivo válido.');
+  }
+
+  if (typeof key !== 'string' || key.length < 12 || key.length > MAX_ORDER_TEXT.IDEMPOTENCY_KEY || /[^a-z0-9:_-]/i.test(key)) {
+    return sendValidationError(req, res, 'idempotency_key debe contener entre 12 y 120 caracteres válidos.');
+  }
+
+  req.publicMenu = { ...req.publicMenu, idSucursal, idempotencyKey: key.toLowerCase() };
   return next();
 };
 

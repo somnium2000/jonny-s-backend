@@ -89,3 +89,25 @@ export const publicMenuOrderCreateCustomerLimiter = buildPublicMenuRateLimiter({
     return `cliente:${idCliente}`;
   }
 });
+
+export const publicMenuOrderRecoveryIpLimiter = buildPublicMenuRateLimiter({
+  max: 60,
+  message: 'Demasiadas consultas de recuperación desde esta IP.'
+});
+
+export const publicMenuOrderRecoveryCustomerLimiter = buildPublicMenuRateLimiter({
+  max: 8,
+  message: 'Demasiadas consultas de recuperación para esta cuenta.',
+  keyGenerator: (request) => `cliente:${request.publicMenu.auth.idCliente}`
+});
+
+export const publicMenuOrderCloseIpLimiter = buildPublicMenuRateLimiter({
+  max: 20,
+  message: 'Demasiados cierres de intentos desde esta IP.'
+});
+
+export const publicMenuOrderCloseCustomerLimiter = buildPublicMenuRateLimiter({
+  max: 5,
+  message: 'Demasiados cierres de intentos para esta cuenta.',
+  keyGenerator: (request) => `cliente:${request.publicMenu.auth.idCliente}`
+});

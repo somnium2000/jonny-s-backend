@@ -1,10 +1,12 @@
 import {
+  closePublicOrderAttemptService,
   createPublicOrderService,
   getPublicHeroCarouselConfigService,
   getMenuVigenteByBranchService,
   getPublicBranchesService,
   getPublicCatalogItemDetailService,
-  getPublicCatalogService
+  getPublicCatalogService,
+  recoverPublicOrderService
 } from './publicMenuService.js';
 import {
   getPublicMenuRequestId,
@@ -106,6 +108,34 @@ export const getPublicCatalogItemDetailController = async (req, res) => {
     });
   } catch (error) {
     return handleControllerError(req, res, error, 'No se pudo obtener el detalle del item publico.');
+  }
+};
+
+export const recoverPublicOrderController = async (req, res) => {
+  try {
+    const { idSucursal, idempotencyKey, auth } = req.publicMenu;
+    const data = await recoverPublicOrderService({ idSucursal, idempotencyKey, auth });
+    if (!data) {
+      return sendPublicMenuClientError(req, res, {
+        status: 404,
+        code: 'PUBLIC_MENU_ORDER_RECOVERY_UNCONFIRMED',
+        message: 'El estado del envío sigue sin confirmarse. Consulta nuevamente con la misma llave.'
+      });
+    }
+
+    return res.status(200).json({ ok: true, request_id: getPublicMenuRequestId(req, res), data });
+  } catch (error) {
+    return handleControllerError(req, res, error, 'No se pudo consultar el pedido desde el menú público.');
+  }
+};
+
+export const closePublicOrderAttemptController = async (req, res) => {
+  try {
+    const { idSucursal, idempotencyKey, auth } = req.publicMenu;
+    const data = await closePublicOrderAttemptService({ idSucursal, idempotencyKey, auth });
+    return res.status(200).json({ ok: true, request_id: getPublicMenuRequestId(req, res), data });
+  } catch (error) {
+    return handleControllerError(req, res, error, 'No se pudo cerrar el intento de pedido.');
   }
 };
 
