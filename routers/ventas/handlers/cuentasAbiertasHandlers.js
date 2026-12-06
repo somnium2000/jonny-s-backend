@@ -33,7 +33,10 @@ const accountRow = async (client, idCuenta, { lock = false } = {}) => {
   const result = await client.query(
     `SELECT id_cuenta_abierta, id_sucursal, id_cliente, referencia, estado, version,
             total_cierre, id_usuario_apertura, id_usuario_cierre,
-            id_sesion_caja_apertura, id_sesion_caja_cierre, fecha_apertura, fecha_cierre
+            id_sesion_caja_apertura, id_sesion_caja_cierre, fecha_apertura, fecha_cierre,
+            (SELECT CONCAT_WS(' ',per.nombre,per.apellido) FROM public.clientes c
+               JOIN public.personas per ON per.id_persona=c.id_persona
+              WHERE c.id_cliente=cuentas_abiertas.id_cliente) AS nombre_cliente
        FROM public.cuentas_abiertas WHERE id_cuenta_abierta = $1 ${lock ? 'FOR UPDATE' : ''}`,
     [idCuenta]
   );
@@ -44,6 +47,7 @@ const accountDto = (row, totals = null) => ({
   id_cuenta_abierta: Number(row.id_cuenta_abierta),
   id_sucursal: Number(row.id_sucursal),
   id_cliente: row.id_cliente === null ? null : Number(row.id_cliente),
+  nombre_cliente: row.nombre_cliente || null,
   referencia: row.referencia || null,
   estado: row.estado,
   version: Number(row.version),
@@ -115,6 +119,9 @@ const ensureOpenVersion = (row, version) => {
 };
 
 const buildOrder = async (deps, client, req, account, scope, idUsuario, perf) => {
+  if (!(await deps.hasColumn(client, 'detalle_pedido', 'configuracion_menu'))) {
+    reject(409, 'CUENTA_SNAPSHOT_NO_DISPONIBLE', 'La base de datos aun no permite guardar el precio historico del consumo.');
+  }
   const body = {
     ...req.body,
     id_sucursal: Number(account.id_sucursal),
@@ -139,7 +146,8 @@ const buildOrder = async (deps, client, req, account, scope, idUsuario, perf) =>
   await deps.attachSalsaInventorySnapshotsToLines({
     client, lines: prepared.data.pedido_lines, idSucursal: prepared.data.id_sucursal
   });
-  return deps.createPedidoPendienteLegacyInTransaction({ client, pedidoPendiente: prepared.data, userId: idUsuario, ventasPerf: perf });
+  return deps.createPedidoPendienteLegacyInTransaction({ client, pedidoPendiente: prepared.data, userId: idUsuario, ventasPerf: perf,
+    captureHistoricalSnapshot: true });
 };
 
 const insertHistory = (client, { idCuenta, idSucursal, type, idPedido = null, idFactura = null, idUsuario, version, detail = {} }) =>
@@ -149,6 +157,26 @@ const insertHistory = (client, { idCuenta, idSucursal, type, idPedido = null, id
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)`,
     [idCuenta, idSucursal, type, idPedido, idFactura, idUsuario, version, JSON.stringify(detail)]
   );
+
+const readCuentaLines = async (client, deps, idCuenta) => {
+  const result = await client.query(
+    `SELECT p.id_pedido,p.fecha_hora_pedido,e.descripcion AS estado_preparacion,
+            dp.id_detalle_pedido,dp.id_producto,dp.id_receta,dp.cantidad,dp.observacion,
+            COALESCE(dp.configuracion_menu->'cuenta_snapshot'->>'nombre_item',
+              'Item historico #' || dp.id_detalle_pedido::text) AS nombre_item,
+            (dp.configuracion_menu->'cuenta_snapshot'->>'precio_unitario') AS precio_unitario,
+            dp.sub_total_pedido::text AS subtotal,dp.total_pedido::text AS total,
+            COALESCE(d.monto_descuento,0)::text AS descuento,
+            dp.configuracion_menu AS configuracion_menu
+       FROM public.pedidos p
+       JOIN public.estados_pedido e ON e.id_estado_pedido=p.id_estado_pedido
+       JOIN public.detalle_pedido dp ON dp.id_pedido=p.id_pedido AND COALESCE(dp.estado,true)=true
+       LEFT JOIN public.descuentos d ON d.id_descuento=dp.id_descuento
+      WHERE p.id_cuenta_abierta=$1 ORDER BY p.id_pedido,dp.id_detalle_pedido`, [idCuenta]
+  );
+  const extras = await deps.fetchDetallePedidoExtras(client, result.rows.map((row) => row.id_detalle_pedido));
+  return result.rows.map((row) => ({ ...row, extras: extras.get(Number(row.id_detalle_pedido)) || [] }));
+};
 
 export const registerCuentasAbiertasRoutes = (router, getDeps) => {
   router.post('/ventas/cuentas-abiertas', checkPermission(['VENTAS_CREAR']), (req, res) => {
@@ -203,25 +231,53 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       const page = req.query?.page === undefined ? 1 : parseId(req.query.page);
       const pageSize = req.query?.page_size === undefined ? 20 : parseId(req.query.page_size);
       if (!page || !pageSize || pageSize > 50) reject(400, 'CUENTA_PAGINACION_INVALIDA', 'page y page_size deben ser positivos; maximo 50.');
+      const search = String(req.query?.q || '').trim().slice(0, 80);
       const result = await client.query(
         `SELECT ca.*, COALESCE(SUM(ppc.monto_total),0)::text AS total,
                 COALESCE(SUM(ppc.monto_pendiente),0)::text AS monto_pendiente,
                 COUNT(p.id_pedido)::int AS pedidos_count,
-                f.id_factura
+                f.id_factura, MAX(CONCAT_WS(' ', per.nombre, per.apellido)) AS nombre_cliente
            FROM public.cuentas_abiertas ca
            LEFT JOIN public.pedidos p ON p.id_cuenta_abierta=ca.id_cuenta_abierta
            LEFT JOIN public.pedidos_pago_control ppc ON ppc.id_pedido=p.id_pedido
            LEFT JOIN public.facturas f ON f.id_cuenta_abierta=ca.id_cuenta_abierta
+           LEFT JOIN public.clientes c ON c.id_cliente=ca.id_cliente
+           LEFT JOIN public.personas per ON per.id_persona=c.id_persona
           WHERE ca.id_sucursal=$1 AND ($2='TODAS' OR ca.estado=$2)
+            AND ($5='' OR POSITION(LOWER($5) IN LOWER(COALESCE(ca.referencia,'')))>0
+              OR POSITION($5 IN ca.id_cuenta_abierta::text)>0
+              OR POSITION(LOWER($5) IN LOWER(CONCAT_WS(' ',per.nombre,per.apellido)))>0)
           GROUP BY ca.id_cuenta_abierta,f.id_factura
           ORDER BY ca.fecha_apertura DESC,ca.id_cuenta_abierta DESC LIMIT $3 OFFSET $4`,
-        [idSucursal, estado, pageSize, (page - 1) * pageSize]
+        [idSucursal, estado, pageSize, (page - 1) * pageSize, search]
       );
       const count = await client.query(
-        `SELECT COUNT(*)::int AS total FROM public.cuentas_abiertas
-          WHERE id_sucursal=$1 AND ($2='TODAS' OR estado=$2)`,[idSucursal,estado]);
+        `SELECT COUNT(*)::int AS total FROM public.cuentas_abiertas ca
+           LEFT JOIN public.clientes c ON c.id_cliente=ca.id_cliente
+           LEFT JOIN public.personas per ON per.id_persona=c.id_persona
+          WHERE ca.id_sucursal=$1 AND ($2='TODAS' OR ca.estado=$2)
+            AND ($3='' OR POSITION(LOWER($3) IN LOWER(COALESCE(ca.referencia,'')))>0
+              OR POSITION($3 IN ca.id_cuenta_abierta::text)>0
+              OR POSITION(LOWER($3) IN LOWER(CONCAT_WS(' ',per.nombre,per.apellido)))>0)`,
+        [idSucursal,estado,search]);
       return { body: { items: result.rows.map((row) => accountDto(row, row)),
         page, page_size: pageSize, total: count.rows[0].total } };
+    }, { transaction: true, readOnly: true });
+  });
+
+  router.get('/ventas/cuentas-abiertas/metodos-pago', checkPermission(['VENTAS_VER']), (req, res) => {
+    const { pool } = getDeps();
+    return withClient(res, pool, async (client) => {
+      const idSucursal = parseId(req.query?.id_sucursal);
+      if (!idSucursal) reject(400, 'CUENTA_SUCURSAL_REQUERIDA', 'id_sucursal es obligatorio.');
+      await loadContext(client, req, idSucursal);
+      const result = await client.query(
+        `SELECT id_metodo_pago,codigo,nombre,COALESCE(afecta_efectivo,false) AS afecta_efectivo
+           FROM public.cat_metodos_pago WHERE COALESCE(estado,true)=true
+          AND UPPER(TRIM(codigo)) IN ('EFECTIVO','TARJETA','TRANSFERENCIA')
+          ORDER BY id_metodo_pago`
+      );
+      return { body: { items: result.rows } };
     }, { transaction: true, readOnly: true });
   });
 
@@ -257,23 +313,15 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
   });
 
   router.get('/ventas/cuentas-abiertas/:id/precuenta', checkPermission(['VENTAS_VER']), (req, res) => {
-    const { pool } = getDeps();
+    const deps = getDeps();
+    const { pool } = deps;
     return withClient(res, pool, async (client) => {
       const idCuenta = parseId(req.params.id);
       if (!idCuenta) reject(400, 'CUENTA_ID_INVALIDO', 'id_cuenta_abierta no es valido.');
       const account = await accountRow(client, idCuenta);
       if (!account) reject(404, 'CUENTA_NO_ENCONTRADA', 'Cuenta no encontrada.');
       await loadContext(client, req, Number(account.id_sucursal));
-      const lines = await client.query(
-        `SELECT p.id_pedido,dp.id_detalle_pedido,dp.cantidad,
-                COALESCE(pr.nombre_producto,r.nombre_receta,'Item') AS nombre_item,
-                dp.sub_total_pedido::text AS subtotal,dp.total_pedido::text AS total
-           FROM public.pedidos p
-           JOIN public.detalle_pedido dp ON dp.id_pedido=p.id_pedido AND COALESCE(dp.estado,true)=true
-           LEFT JOIN public.productos pr ON pr.id_producto=dp.id_producto
-           LEFT JOIN public.recetas r ON r.id_receta=dp.id_receta
-          WHERE p.id_cuenta_abierta=$1 ORDER BY p.id_pedido,dp.id_detalle_pedido`, [idCuenta]
-      );
+      const lines = await readCuentaLines(client, deps, idCuenta);
       const totals = await readCuentaTotals(client,idCuenta);
       const amounts = await client.query(
         `SELECT
@@ -286,8 +334,8 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
               JOIN public.detalle_pedido dp ON dp.id_pedido=p.id_pedido AND COALESCE(dp.estado,true)=true
               JOIN public.descuentos d ON d.id_descuento=dp.id_descuento
              WHERE p.id_cuenta_abierta=$1) AS descuentos`,[idCuenta]);
-      const ids = [...new Set(lines.rows.map((row)=>Number(row.id_pedido)))];
-      return { body: { ...accountDto(account,totals), pedidos:ids, items: lines.rows,
+      const ids = [...new Set(lines.map((row)=>Number(row.id_pedido)))];
+      return { body: { ...accountDto(account,totals), pedidos:ids, items: lines,
         subtotal:amounts.rows[0].subtotal,descuentos:amounts.rows[0].descuentos,
         impuestos:amounts.rows[0].impuestos,total:totals.total,
         monto_pendiente:totals.monto_pendiente,leyenda:'Precuenta no fiscal' } };
@@ -295,25 +343,30 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
   });
 
   router.get('/ventas/cuentas-abiertas/:id', checkPermission(['VENTAS_VER']), (req, res) => {
-    const { pool } = getDeps();
+    const deps = getDeps();
+    const { pool } = deps;
     return withClient(res, pool, async (client) => {
       const idCuenta = parseId(req.params.id);
       if (!idCuenta) reject(400, 'CUENTA_ID_INVALIDO', 'id_cuenta_abierta no es valido.');
       const account = await accountRow(client,idCuenta);
       if (!account) reject(404, 'CUENTA_NO_ENCONTRADA', 'Cuenta no encontrada.');
       await loadContext(client,req,Number(account.id_sucursal));
-      const [totals, orders, history, invoice] = await Promise.all([
+      const [totals, orders, history, invoice, lines] = await Promise.all([
         readCuentaTotals(client,idCuenta),
         client.query(`SELECT p.id_pedido,p.fecha_hora_pedido,p.total::text AS total,p.estado_pago,
+                             e.descripcion AS estado_preparacion,
                              ppc.monto_pendiente::text AS monto_pendiente
                         FROM public.pedidos p JOIN public.pedidos_pago_control ppc ON ppc.id_pedido=p.id_pedido
+                        JOIN public.estados_pedido e ON e.id_estado_pedido=p.id_estado_pedido
                        WHERE p.id_cuenta_abierta=$1 ORDER BY p.id_pedido`,[idCuenta]),
         client.query(`SELECT tipo_evento,id_pedido,id_factura,id_usuario,version,detalle,fecha_evento
                         FROM public.cuentas_abiertas_historial WHERE id_cuenta_abierta=$1 ORDER BY id_evento`,[idCuenta]),
-        client.query(`SELECT id_factura,codigo_venta FROM public.facturas WHERE id_cuenta_abierta=$1`,[idCuenta])
+        client.query(`SELECT id_factura,codigo_venta FROM public.facturas WHERE id_cuenta_abierta=$1`,[idCuenta]),
+        readCuentaLines(client,deps,idCuenta)
       ]);
       return { body: { ...accountDto({ ...account,id_factura:invoice.rows[0]?.id_factura },totals),
-        pedidos:orders.rows,historial:history.rows,codigo_venta:invoice.rows[0]?.codigo_venta || null } };
+        pedidos:orders.rows.map((row) => ({ ...row, items: lines.filter((line) => Number(line.id_pedido) === Number(row.id_pedido)) })),
+        historial:history.rows,codigo_venta:invoice.rows[0]?.codigo_venta || null } };
     }, { transaction: true, readOnly: true });
   });
 
@@ -433,18 +486,23 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       const detail=await client.query(
         `SELECT dp.id_pedido,dp.id_detalle_pedido,dp.sub_total_pedido,dp.total_pedido,dp.id_producto,
                 dp.id_descuento,dp.id_receta,dp.cantidad,dp.observacion,dp.configuracion_menu,
-                COALESCE(pr.nombre_producto,r.nombre_receta,'Item de pedido') AS nombre_item,
-                COALESCE(pr.precio,r.precio,NULL) AS precio_unitario
+                dp.configuracion_menu->'cuenta_snapshot'->>'nombre_item' AS nombre_item,
+                NULLIF(dp.configuracion_menu->'cuenta_snapshot'->>'precio_unitario','')::numeric AS precio_unitario,
+                NULLIF(dp.configuracion_menu->'cuenta_snapshot'->>'subtotal_extras','')::numeric AS subtotal_extras,
+                NULLIF(dp.configuracion_menu->'cuenta_snapshot'->>'descuento_linea','')::numeric AS descuento_linea,
+                NULLIF(dp.configuracion_menu->'cuenta_snapshot'->>'descuento_global','')::numeric AS descuento_global,
+                NULLIF(dp.configuracion_menu->'cuenta_snapshot'->>'id_descuento_catalogo_linea','')::int AS id_descuento_catalogo_linea,
+                NULLIF(dp.configuracion_menu->'cuenta_snapshot'->>'id_descuento_catalogo_global','')::int AS id_descuento_catalogo_global
            FROM public.detalle_pedido dp
-           LEFT JOIN public.productos pr ON pr.id_producto=dp.id_producto
-           LEFT JOIN public.recetas r ON r.id_receta=dp.id_receta
           WHERE dp.id_pedido=ANY($1::int[]) AND COALESCE(dp.estado,true)=true
           ORDER BY dp.id_pedido,dp.id_detalle_pedido FOR UPDATE OF dp`,[ids]);
       if(!detail.rowCount) reject(409,'CUENTA_DETALLE_VACIO','No hay detalle de consumo.');
+      if(detail.rows.some((row)=>!row.nombre_item || row.precio_unitario === null))
+        reject(409,'CUENTA_SNAPSHOT_INCOMPLETO','Un consumo carece de su precio o nombre historico.');
       const extras=await deps.fetchDetallePedidoExtras(client,detail.rows.map((row)=>row.id_detalle_pedido));
       for(const idPedido of ids){
         const rows=detail.rows.filter((row)=>Number(row.id_pedido)===idPedido)
-          .map((row)=>({...row,extras_detalle:extras.get(Number(row.id_detalle_pedido))||[]}));
+          .map((row)=>({...row,origen_factura:'CUENTA_ABIERTA',extras_detalle:extras.get(Number(row.id_detalle_pedido))||[]}));
         if(!rows.length) reject(409,'CUENTA_DETALLE_VACIO','Un pedido no tiene detalle de consumo.');
         const inserted=await deps.insertDetalleFacturasDesdePedidoBatch({client,idFactura,idPedido,rows});
         const invoiceDetailByOrderDetail=new Map((inserted.inserted||[]).map((row)=>[

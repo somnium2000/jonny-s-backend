@@ -4258,7 +4258,7 @@ const buildPedidoFacturaSnapshot = (row, quantity, tipoItem, precioUnitario, sub
     id_descuento_catalogo_global: row.id_descuento_catalogo_global || null,
     observacion: row.observacion || null,
     extras: Array.isArray(row.extras_detalle) ? row.extras_detalle : [],
-    origen: 'PEDIDO_PENDIENTE'
+    origen: row.origen_factura || 'PEDIDO_PENDIENTE'
   };
   const componentSnapshot = buildComplementSnapshotFromMenuConfig(row.configuracion_menu);
   if (componentSnapshot && !snapshot.componentes && !snapshot.complementos) {
@@ -4273,12 +4273,14 @@ const prepareDetalleFacturaDesdePedido = (row, idPedido) => {
   const tipoItem = normalizeTipoItem(idReceta ? 'RECETA' : idProducto ? 'PRODUCTO' : 'ITEM');
   const subTotal = roundMoney(row.sub_total_pedido);
   const totalDetalle = roundMoney(row.total_pedido ?? row.sub_total_pedido);
-  const precioBase = roundMoney(row.precio_unitario || (subTotal > 0 ? subTotal : totalDetalle));
+  const precioHistorico = row.precio_unitario === null || row.precio_unitario === undefined
+    ? null : roundMoney(row.precio_unitario);
+  const precioBase = precioHistorico ?? roundMoney(subTotal > 0 ? subTotal : totalDetalle);
   const cantidadPersistida = Number(row.cantidad ?? 0);
   const cantidad = Number.isFinite(cantidadPersistida) && cantidadPersistida > 0
     ? cantidadPersistida
     : inferKitchenItemQuantity(subTotal, precioBase);
-  const precioUnitario = precioBase > 0 ? precioBase : roundMoney(subTotal / Math.max(cantidad, 1));
+  const precioUnitario = precioHistorico ?? (precioBase > 0 ? precioBase : roundMoney(subTotal / Math.max(cantidad, 1)));
   const idDetallePedido = parseOptionalPositiveInt(row.id_detalle_pedido);
   const snapshot = buildPedidoFacturaSnapshot(row, cantidad, tipoItem, precioUnitario, subTotal, totalDetalle);
 
@@ -7839,6 +7841,7 @@ registerCuentasAbiertasRoutes(router, () => ({
   pool, checkPermission, resolveRequestUserSucursalScope, requestHasAnyPermission,
   parseOptionalPositiveInt, validatePedidoPendienteIdempotencyKeyHeader,
   buildPedidoPendientePayload, createPedidoPendienteLegacyInTransaction,
+  hasColumn,
   attachSalsaInventorySnapshotsToLines,
   createVentasPerfTracker, resolveCajaSession, lockCajaFinancialSession,
   validateCajaSessionOpenForFinancialWrite, resolveMetodoPagoRegistroPedido,
@@ -8329,7 +8332,7 @@ async function listarPedidosPendientesPago(req, res) {
     client.release();
   }
 }
-const createPedidoPendienteLegacyInTransaction = async ({ client, pedidoPendiente, userId, ventasPerf, cuentaDivisionPlan = null }) => {
+const createPedidoPendienteLegacyInTransaction = async ({ client, pedidoPendiente, userId, ventasPerf, cuentaDivisionPlan = null, captureHistoricalSnapshot = false }) => {
     const descuentosStart = ventasPerf.now();
     for (const line of pedidoPendiente.pedido_lines) {
       let idDescuento = null;
@@ -8399,10 +8402,24 @@ const createPedidoPendienteLegacyInTransaction = async ({ client, pedidoPendient
     const hasDetallePedidoConfiguracionMenu = await hasColumn(client, 'detalle_pedido', 'configuracion_menu');
     const detalleStart = ventasPerf.now();
     const pedidoLineRefs = [];
-    const detallePedidoRows = pedidoPendiente.pedido_lines.map((line) => ({
-      line,
-      configuracionMenu: buildComplementLineConfig(line)
-    }));
+    const detallePedidoRows = pedidoPendiente.pedido_lines.map((line) => {
+      const menuConfig = buildComplementLineConfig(line);
+      return {
+        line,
+        configuracionMenu: captureHistoricalSnapshot ? {
+          ...(menuConfig || {}),
+          cuenta_snapshot: {
+            nombre_item: String(line.nombre_item || 'Item de pedido').trim(),
+            precio_unitario: roundMoney(line.precio_unitario),
+            subtotal_extras: roundMoney(line.subtotal_extras),
+            descuento_linea: roundMoney(line.descuento_linea),
+            descuento_global: roundMoney(line.descuento_global),
+            id_descuento_catalogo_linea: line.id_descuento_catalogo_linea_aplicado || null,
+            id_descuento_catalogo_global: line.id_descuento_catalogo_global || null
+          }
+        } : menuConfig
+      };
+    });
 
     if (detallePedidoRows.length > 0) {
       const detallePedidoParams = [];
