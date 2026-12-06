@@ -172,7 +172,8 @@ const createInertDb = () => {
           nombre_item: pedidoPendiente.pedido_lines[0]?.nombre || 'Producto histórico',
           precio_unitario: pedidoPendiente.pedido_lines[0]?.precio,
           extras_detalle: pedidoPendiente.pedido_lines[0]?.extras_detalle || [] }] });
-      return { idPedido, responseBody: { total: pedidoPendiente.total } };
+      return { idPedido, responseBody: { total: pedidoPendiente.total, requiere_cocina: true,
+        requiere_revision: false, accion_operativa: 'ENVIAR_COCINA', lineas_invalidas: [] } };
     },
     resolveCajaSession: async ({ idSesionCaja }) => !cashSessionActive ? { ok: false, reason: 'NO_ACTIVE_SESSION' }
       : idSesionCaja !== 1 ? { ok: false, reason: 'SESSION_SCOPE_MISMATCH' }
@@ -256,6 +257,10 @@ test('inert HTTP: abrir, agregar dos consumos, precuenta, rollback, cobrar con c
   const opened = await request('/ventas/cuentas-abiertas', { method: 'POST', body: openBody, key: 'open-1' });
   assert.equal(opened.status, 201);
   assert.equal(opened.body.id_cuenta_abierta, 100);
+  assert.equal(opened.body.id_pedido, 900);
+  assert.equal(opened.body.requiere_cocina, true);
+  assert.equal(opened.body.numero_pedido, 'PED-00900');
+  assert.equal(opened.body.total_productos, 1);
   assert.equal(opened.body.total, '10.00');
   assert.equal((await request('/ventas/cuentas-abiertas', { method:'POST',body:openBody,key:'open-1' })).body.idempotent_replay,true);
   assert.equal(db.state.orders.length,1);
@@ -271,10 +276,15 @@ test('inert HTTP: abrir, agregar dos consumos, precuenta, rollback, cobrar con c
   const add = async (version, price, key) => request('/ventas/cuentas-abiertas/100/consumos', {
     method: 'POST', body: { id_sucursal: 1, id_sesion_caja: 1, version, items: [{ precio: price }] }, key
   });
-  assert.equal((await add(1, '20.00', 'add-1')).body.total, '30.00');
+  const firstAddition = await add(1, '20.00', 'add-1');
+  assert.equal(firstAddition.body.total, '30.00');
+  assert.equal(firstAddition.body.id_pedido, 901);
+  assert.equal(firstAddition.body.requiere_cocina, true);
   assert.equal((await add(1, '20.00', 'add-1')).body.idempotent_replay,true);
   assert.equal(db.state.orders.length,2);
-  assert.equal((await add(2, '30.00', 'add-2')).body.total, '60.00');
+  const secondAddition = await add(2, '30.00', 'add-2');
+  assert.equal(secondAddition.body.total, '60.00');
+  assert.equal(secondAddition.body.id_pedido, 902);
   assert.equal(db.stats().salsaSnapshots, 3);
   assert.equal((await add(1, '99.00', 'stale')).body.code, 'CUENTA_VERSION_CONFLICT');
   const precuenta = await request('/ventas/cuentas-abiertas/100/precuenta');

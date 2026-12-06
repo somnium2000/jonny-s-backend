@@ -146,9 +146,19 @@ const buildOrder = async (deps, client, req, account, scope, idUsuario, perf) =>
   await deps.attachSalsaInventorySnapshotsToLines({
     client, lines: prepared.data.pedido_lines, idSucursal: prepared.data.id_sucursal
   });
-  return deps.createPedidoPendienteLegacyInTransaction({ client, pedidoPendiente: prepared.data, userId: idUsuario, ventasPerf: perf,
+  const created = await deps.createPedidoPendienteLegacyInTransaction({ client, pedidoPendiente: prepared.data, userId: idUsuario, ventasPerf: perf,
     captureHistoricalSnapshot: true });
+  return { ...created, totalProductos: prepared.data.pedido_lines.reduce((total, line) => total + Number(line.cantidad ?? 1), 0) };
 };
+
+const newOrderPrintContext = (order) => ({
+  numero_pedido: `PED-${String(order.idPedido).padStart(5, '0')}`,
+  total_productos: order.totalProductos,
+  requiere_cocina: order.responseBody.requiere_cocina === true,
+  requiere_revision: order.responseBody.requiere_revision === true,
+  accion_operativa: order.responseBody.accion_operativa || null,
+  lineas_invalidas: Array.isArray(order.responseBody.lineas_invalidas) ? order.responseBody.lineas_invalidas : []
+});
 
 const insertHistory = (client, { idCuenta, idSucursal, type, idPedido = null, idFactura = null, idUsuario, version, detail = {} }) =>
   client.query(
@@ -212,7 +222,7 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       await insertHistory(client, { idCuenta, idSucursal, type: 'APERTURA', idPedido: order.idPedido, idUsuario, version: 1,
         detail: { total_pedido: order.responseBody.total } });
       const totals = await readCuentaTotals(client, idCuenta);
-      const responseBody = { ...accountDto(account, totals), id_pedido: order.idPedido,
+      const responseBody = { ...accountDto(account, totals), id_pedido: order.idPedido, ...newOrderPrintContext(order),
         ...(order.responseBody.warning ? { warning: order.responseBody.warning } : {}) };
       await completeCuentaOperation(client, { idOperacion: operation.idOperacion, idCuentaAbierta: idCuenta,
         idPedido: order.idPedido, httpStatus: 201, responseBody });
@@ -391,7 +401,7 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       await insertHistory(client,{idCuenta,idSucursal,type:'CONSUMO',idPedido:order.idPedido,idUsuario,version,
         detail:{total_pedido:order.responseBody.total}});
       const totals = await readCuentaTotals(client,idCuenta);
-      const responseBody = { ...accountDto(updated.rows[0],totals),id_pedido:order.idPedido,
+      const responseBody = { ...accountDto(updated.rows[0],totals),id_pedido:order.idPedido,...newOrderPrintContext(order),
         ...(order.responseBody.warning ? {warning:order.responseBody.warning}: {}) };
       await completeCuentaOperation(client,{idOperacion:operation.idOperacion,idCuentaAbierta:idCuenta,
         idPedido:order.idPedido,httpStatus:201,responseBody});

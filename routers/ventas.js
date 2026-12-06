@@ -6612,6 +6612,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
     const hasKdsExpectedMinutes = await hasPedidosColumn(client, 'kds_expected_minutes');
     const hasKdsExpectedRule = await hasPedidosColumn(client, 'kds_expected_rule');
     const hasVisibleEnCocinaAt = await hasPedidosColumn(client, 'visible_en_cocina_at');
+    const hasCuentaAbierta = await hasPedidosColumn(client, 'id_cuenta_abierta');
     const hasPedidosContacto = await hasTable(client, 'pedidos_contacto');
     const hasPedidosContactoCorreo = hasPedidosContacto && await hasColumn(client, 'pedidos_contacto', 'correo');
 
@@ -6747,6 +6748,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
       `
         SELECT
           p.id_pedido,
+          ${hasCuentaAbierta ? 'p.id_cuenta_abierta' : 'NULL::bigint AS id_cuenta_abierta'},
           p.descripcion_pedido,
           p.descripcion_envio,
           p.fecha_hora_pedido,
@@ -6766,14 +6768,12 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
           COALESCE(ppc.monto_total, p.total, 0)::numeric(14,2) AS monto_total,
           COALESCE(ppc.monto_pagado, 0)::numeric(14,2) AS monto_pagado,
           COALESCE(ppc.monto_pendiente, 0)::numeric(14,2) AS monto_pendiente,
-          -- HOTFIX (saldo dividido oculto): igual que en
-          -- GET /ventas/pedidos-pendientes, puede_cobrar depende
-          -- unicamente del saldo real (estado_pago + monto_pendiente),
-          -- nunca de si ya existe id_factura ni de si ya existe una
-          -- division PENDIENTE persistida.
+          -- El saldo de cuenta dividida sigue cobrable, pero un pedido
+          -- vinculado a cuenta abierta solo se cobra al cerrar la cuenta.
           (
             UPPER(TRIM(COALESCE(ppc.estado_pago_codigo, ''))) = '${PEDIDO_PENDIENTE_ESTADO_PAGO}'
             AND COALESCE(ppc.monto_pendiente, 0) > 0
+            ${hasCuentaAbierta ? 'AND p.id_cuenta_abierta IS NULL' : ''}
           ) AS puede_cobrar,
           ${validacionSelect},
           ${pagoConfirmadoAtSelect},
