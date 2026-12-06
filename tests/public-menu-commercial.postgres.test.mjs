@@ -63,7 +63,7 @@ const schema = `
   CREATE TABLE cat_pedidos_estados_pago (id_estado_pago_pedido int PRIMARY KEY,codigo text,estado bool);
   CREATE TABLE cat_delivery_estados (id_estado_delivery int,codigo text,estado bool);
   CREATE TABLE pedidos (id_pedido serial PRIMARY KEY,fecha_hora_pedido timestamp,validacion_pago_vence_at timestamp,
-    visible_en_cocina_at timestamp,descripcion_pedido text,descripcion_envio text,sub_total numeric,isv numeric,total numeric,
+    cancelado_por_timeout_at timestamp,visible_en_cocina_at timestamp,descripcion_pedido text,descripcion_envio text,sub_total numeric,isv numeric,total numeric,
     id_estado_pedido int,id_sucursal int,id_cliente int,id_usuario int,origen_pedido text,estado_pago text,tipo_entrega text,
     canal text,pago_confirmado_at timestamp);
   CREATE TABLE pedidos_contacto (id_pedido int REFERENCES pedidos,nombre_contacto text,telefono_contacto text,telefono_normalizado text,correo text);
@@ -835,6 +835,40 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     return created.body.data.id_pedido;
   };
 
+  await t.test('el vencimiento del menú respeta los diez minutos en sesiones UTC, Honduras y Asia', async () => {
+    for (const timezone of ['UTC', 'America/Tegucigalpa', 'Asia/Tokyo']) {
+      const sessionPool = new pg.Pool({ ...connection, options: `-c timezone=${timezone}` });
+      try {
+        await hooks.run({ pool: sessionPool }, async () => {
+          const key = 'pm-g-timezone-' + timezone.replace('/', '-');
+          const fresh = await postProducts(key + '-nuevo');
+          const expired = await postProducts(key + '-vencido');
+          const { rows: [deadline] } = await query(`
+            SELECT EXTRACT(EPOCH FROM (validacion_pago_vence_at-fecha_hora_pedido))::int AS segundos
+            FROM pedidos WHERE id_pedido=$1`, [fresh]);
+          assert.equal(deadline.segundos, 600);
+          await query(`UPDATE pedidos SET validacion_pago_vence_at =
+            (NOW() AT TIME ZONE 'America/Tegucigalpa') - interval '1 minute' WHERE id_pedido=$1`, [expired]);
+
+          const confirmed = await confirmPayment(fresh);
+          assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+          assert.equal((await query('SELECT estado_pago FROM pedidos WHERE id_pedido=$1', [expired])).rows[0].estado_pago, 'PENDIENTE_VALIDACION');
+          const rejected = await payAtRegister(expired, key + '-caja', { id_metodo_pago: 1, monto_recibido: 50 });
+          assert.equal(rejected.body.code, 'VENTAS_PEDIDO_PAGO_VENCIDO', JSON.stringify(rejected.body));
+          assert.deepEqual(await registeredSale(expired), []);
+          assert.equal((await confirmPayment(expired)).status, 409);
+          const { rows: [cancelled] } = await query(`
+            SELECT estado_pago,
+              abs(EXTRACT(EPOCH FROM (cancelado_por_timeout_at - (NOW() AT TIME ZONE 'America/Tegucigalpa')))) < 10 AS local
+            FROM pedidos WHERE id_pedido=$1`, [expired]);
+          assert.deepEqual(cancelled, { estado_pago: 'CANCELADO_TIMEOUT', local: true });
+        });
+      } finally {
+        await sessionPool.end();
+      }
+    }
+  });
+
   for (const [mode, options, payment] of [
     ['dine-in', { servicio: { mesa: '12' } }, { id_metodo_pago: 1, monto_recibido: 50 }],
     ['pickup', {}, { id_metodo_pago: 1, monto_recibido: 50 }],
@@ -899,6 +933,7 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     assert.equal(partial.body.monto_pendiente, 25);
     assert.deepEqual(await productMovements(id), []);
     assert.equal(await stock(), initial);
+    assert.equal((await query('SELECT validacion_pago_vence_at FROM pedidos WHERE id_pedido=$1', [id])).rows[0].validacion_pago_vence_at, null);
     const results = await Promise.all([
       payAtRegister(id, key + '-ultimo', splitPayment(last)),
       payAtRegister(id, key + '-ultimo', splitPayment(last))

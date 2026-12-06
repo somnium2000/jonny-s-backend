@@ -2007,7 +2007,13 @@ const isPedidoKdsVencido = (pedido) => {
   return Date.now() >= expireAtMs;
 };
 
-const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [] }) => {
+const publicOrderLocalNow = "(NOW() AT TIME ZONE 'America/Tegucigalpa')";
+const uncollectedPublicOrder = `NOT EXISTS (
+  SELECT 1 FROM public.pedidos_pago_control pc
+  WHERE pc.id_pedido = p.id_pedido AND pc.monto_pagado > 0
+)`;
+
+const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [], idPedido = null }) => {
   const hasEstadoPago = await hasPedidosColumn(client, 'estado_pago');
   const hasValidacionVence = await hasPedidosColumn(client, 'validacion_pago_vence_at');
   if (!hasEstadoPago || !hasValidacionVence) {
@@ -2034,9 +2040,14 @@ const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [] }) =>
     params.push(allowedSucursalIds);
     sucursalClause = `AND p.id_sucursal = ANY($${params.length}::int[])`;
   }
+  let pedidoClause = '';
+  if (idPedido) {
+    params.push(idPedido);
+    pedidoClause = `AND p.id_pedido = $${params.length}`;
+  }
 
   const timeoutSetSql = hasCanceladoPorTimeoutAt
-    ? 'cancelado_por_timeout_at = NOW(),'
+    ? `cancelado_por_timeout_at = ${publicOrderLocalNow},`
     : '';
 
   const updateResult = await client.query(
@@ -2051,8 +2062,10 @@ const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [] }) =>
         AND p.id_estado_pedido = $1
         AND UPPER(TRIM(COALESCE(p.estado_pago, ''))) = $2
         AND p.validacion_pago_vence_at IS NOT NULL
-        AND p.validacion_pago_vence_at <= NOW()
+        AND p.validacion_pago_vence_at <= ${publicOrderLocalNow}
+        AND ${uncollectedPublicOrder}
         ${sucursalClause}
+        ${pedidoClause}
       RETURNING p.id_pedido
     `,
     params
@@ -6688,8 +6701,11 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
 
     const estadoPagoSelect = hasEstadoPago ? 'p.estado_pago' : `NULL::text AS estado_pago`;
     const validacionSelect = hasValidacionVence
-      ? 'p.validacion_pago_vence_at'
-      : 'NULL::timestamp AS validacion_pago_vence_at';
+      ? `p.validacion_pago_vence_at,
+         CASE WHEN p.validacion_pago_vence_at IS NOT NULL THEN
+           GREATEST(0, CEIL(EXTRACT(EPOCH FROM (p.validacion_pago_vence_at - ${publicOrderLocalNow})) / 60))::int
+         END AS minutos_restantes_pago`
+      : 'NULL::timestamp AS validacion_pago_vence_at, NULL::int AS minutos_restantes_pago';
     const pagoConfirmadoAtSelect = hasPagoConfirmadoAt
       ? 'p.pago_confirmado_at'
       : 'NULL::timestamp AS pago_confirmado_at';
@@ -6956,11 +6972,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
       params
     );
 
-    const nowMs = Date.now();
     const rows = result.rows.map((row) => {
-      const venceAt = row.validacion_pago_vence_at ? new Date(row.validacion_pago_vence_at) : null;
-      const remainingMs = venceAt ? (venceAt.getTime() - nowMs) : null;
-      const minutosRestantes = remainingMs === null ? null : Math.max(0, Math.ceil(remainingMs / 60000));
       const routing = classifyPedidoOperationalRouting(row.items, {
         estado_pago: row.estado_pago_control || row.estado_pago,
         canal: row.canal,
@@ -6972,8 +6984,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
         ...row,
         ...routing,
         pago_validado: String(row.estado_pago || '').toUpperCase() === PEDIDO_ESTADO_PAGO.PAGADO_CONFIRMADO,
-        pago_expirado: String(row.estado_pago_legacy || row.estado_pago || '').toUpperCase() === PEDIDO_ESTADO_PAGO.CANCELADO_TIMEOUT,
-        minutos_restantes_pago: minutosRestantes
+        pago_expirado: String(row.estado_pago_legacy || row.estado_pago || '').toUpperCase() === PEDIDO_ESTADO_PAGO.CANCELADO_TIMEOUT
       };
     });
 
@@ -7009,7 +7020,11 @@ router.post('/ventas/pedidos-menu/:id/confirmar-pago', checkPermission(['VENTAS_
       ? scope.allowedSucursalIds.filter((value) => Number.isInteger(Number(value)) && Number(value) > 0).map(Number)
       : [];
 
-    await expirePendingPublicOrders({ client, allowedSucursalIds });
+    const expiry = await expirePendingPublicOrders({ client, allowedSucursalIds, idPedido });
+    if (expiry.expiredCount) {
+      await client.query('COMMIT');
+      return res.status(409).json({ error: true, message: 'El pedido ya fue cancelado por vencimiento de pago.' });
+    }
 
     const hasEstadoPago = await hasPedidosColumn(client, 'estado_pago');
     const hasPagoConfirmadoAt = await hasPedidosColumn(client, 'pago_confirmado_at');
@@ -7030,12 +7045,16 @@ router.post('/ventas/pedidos-menu/:id/confirmar-pago', checkPermission(['VENTAS_
       return res.status(409).json({ error: true, message: 'No existe estado PENDIENTE para pedidos.' });
     }
 
+    const vencimientoSelect = hasValidacionVence
+      ? `p.validacion_pago_vence_at <= ${publicOrderLocalNow} AND ${uncollectedPublicOrder}`
+      : 'FALSE';
     const pedidoResult = await client.query(
       `
-        SELECT id_pedido, id_estado_pedido, id_sucursal, estado_pago, validacion_pago_vence_at
-        FROM pedidos
-        WHERE id_pedido = $1
-        FOR UPDATE
+        SELECT p.id_pedido, p.id_estado_pedido, p.id_sucursal, p.estado_pago,
+               (${vencimientoSelect}) AS validacion_vencida
+        FROM pedidos p
+        WHERE p.id_pedido = $1
+        FOR UPDATE OF p
       `,
       [idPedido]
     );
@@ -7080,23 +7099,16 @@ router.post('/ventas/pedidos-menu/:id/confirmar-pago', checkPermission(['VENTAS_
       return res.status(409).json({ error: true, message: 'El pedido ya fue cancelado por vencimiento de pago.' });
     }
 
-    if (hasValidacionVence && pedido.validacion_pago_vence_at) {
-      const venceAt = new Date(pedido.validacion_pago_vence_at).getTime();
-      if (Number.isFinite(venceAt) && venceAt <= Date.now()) {
-        await client.query(
-          `
-            UPDATE pedidos
-            SET estado_pago = $2
-            WHERE id_pedido = $1
-          `,
-          [idPedido, PEDIDO_ESTADO_PAGO.CANCELADO_TIMEOUT]
-        );
-        await client.query('COMMIT');
-        return res.status(409).json({
-          error: true,
-          message: 'La ventana de validacion de pago expiro (10 minutos).'
-        });
-      }
+    if (pedido.validacion_vencida) {
+      await client.query(
+        'UPDATE pedidos SET estado_pago = $2 WHERE id_pedido = $1',
+        [idPedido, PEDIDO_ESTADO_PAGO.CANCELADO_TIMEOUT]
+      );
+      await client.query('COMMIT');
+      return res.status(409).json({
+        error: true,
+        message: 'La ventana de validacion de pago expiro (10 minutos).'
+      });
     }
 
     const updateFields = ['estado_pago = $2'];
@@ -7180,7 +7192,11 @@ router.put('/ventas/pedidos-menu/:id/estado', checkPermission([
       ? scope.allowedSucursalIds.filter((value) => Number.isInteger(Number(value)) && Number(value) > 0).map(Number)
       : [];
 
-    await expirePendingPublicOrders({ client, allowedSucursalIds });
+    const expiry = await expirePendingPublicOrders({ client, allowedSucursalIds, idPedido });
+    if (expiry.expiredCount) {
+      await client.query('COMMIT');
+      return res.status(409).json({ error: true, message: 'El pedido ya fue cancelado por vencimiento de pago.' });
+    }
 
     const hasKdsStartedAt = await hasPedidosColumn(client, 'kds_started_at');
     const hasKdsExpectedMinutes = await hasPedidosColumn(client, 'kds_expected_minutes');
@@ -9213,10 +9229,12 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
     }
 
     const contextoStart = ventasPerf.now();
+    const hasPaymentDeadline = await hasColumn(client, 'pedidos', 'validacion_pago_vence_at');
     const contextoBaseResult = await client.query(
       `
         WITH pedido_locked AS (
-          SELECT p.*
+          SELECT p.*,
+            ${hasPaymentDeadline ? `p.validacion_pago_vence_at <= ${publicOrderLocalNow}` : 'FALSE'} AS validacion_vencida
           FROM public.pedidos p
           WHERE p.id_pedido = $1
           FOR UPDATE
@@ -9283,6 +9301,20 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
     if (!pagoControl) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: true, code: 'PEDIDO_PAGO_CONTROL_NO_ENCONTRADO', message: 'El pedido no tiene control de pago pendiente.' });
+    }
+    const isMenuOrder = normalizePedidoCatalogCode(pedido.origen_pedido) === 'MENU';
+    const legacyPaymentState = normalizePedidoCatalogCode(pedido.estado_pago);
+    if (isMenuOrder && (
+      legacyPaymentState === PEDIDO_ESTADO_PAGO.CANCELADO_TIMEOUT
+      || (legacyPaymentState === PEDIDO_ESTADO_PAGO.PENDIENTE_VALIDACION
+        && pedido.validacion_vencida && !(Number(pagoControl.monto_pagado) > 0))
+    )) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: true,
+        code: 'VENTAS_PEDIDO_PAGO_VENCIDO',
+        message: 'La ventana de validación del pago venció.'
+      });
     }
 
     const cuentaDivididaStart = ventasPerf.now();
@@ -10093,6 +10125,12 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
           observacionPago
         ]
       );
+    }
+
+    if (isMenuOrder && !pedidoPagadoCompleto && hasPaymentDeadline && pedido.validacion_pago_vence_at) {
+      // El primer abono cierra la ventana de validación. La fila del pedido
+      // está bloqueada, así que un vencimiento concurrente reevalúa el plazo.
+      await client.query('UPDATE pedidos SET validacion_pago_vence_at = NULL WHERE id_pedido = $1', [idPedido]);
     }
 
     if (pedidoPagadoCompleto) {
