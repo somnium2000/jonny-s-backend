@@ -207,9 +207,11 @@ export const fetchVentaDetailHeader = async (
         f.codigo_venta,
         f.fecha_operacion,
         f.id_pedido,
+        f.id_cuenta_abierta,
+        ca.referencia AS cuenta_referencia,
         p.descripcion_pedido,
         p.descripcion_envio,
-        COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) AS fecha_hora_pedido,
+        COALESCE(p.fecha_hora_pedido, ca.fecha_apertura, f.fecha_hora_facturacion) AS fecha_hora_pedido,
         COALESCE(p.sub_total, df_info.subtotal_neto, 0) AS sub_total,
         0::numeric(12,2) AS isv,
         COALESCE(
@@ -219,6 +221,7 @@ export const fetchVentaDetailHeader = async (
         ) AS total,
         p.id_estado_pedido,
         CASE
+          WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA'
           WHEN p.id_pedido IS NULL THEN '${VENTA_DIRECTA_LABEL}'
           ELSE ep.descripcion
         END AS estado_pedido,
@@ -274,6 +277,7 @@ export const fetchVentaDetailHeader = async (
         COALESCE(df_info.total_items, 0) AS total_items,
         COALESCE(df_info.descuento_total, 0) AS descuento_total
       FROM facturas f
+      LEFT JOIN public.cuentas_abiertas ca ON ca.id_cuenta_abierta = f.id_cuenta_abierta
       LEFT JOIN pedidos p ON p.id_pedido = f.id_pedido
       LEFT JOIN estados_pedido ep ON ep.id_estado_pedido = p.id_estado_pedido
       LEFT JOIN sucursales s ON s.id_sucursal = COALESCE(p.id_sucursal, f.id_sucursal)
@@ -731,6 +735,7 @@ export const fetchKitchenSaleDetailRows = async (client, idFactura) =>
     `
           SELECT
             df.id_detalle_factura AS id_detalle,
+            df.id_pedido,
             COALESCE(dfo.id_detalle_pedido, df.id_detalle_pedido::int) AS id_detalle_pedido,
             CASE
               WHEN NULLIF(TRIM(dfo.tipo_item), '') IS NOT NULL THEN UPPER(TRIM(dfo.tipo_item))

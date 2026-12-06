@@ -110,6 +110,7 @@ export const resolveFacturaLinesForUpdate = async (client, idFactura) => {
         COALESCE(dfo.id_producto, df.id_producto) AS id_producto,
         COALESCE(dfo.id_receta, df.id_receta::int) AS id_receta,
         COALESCE(dfo.id_detalle_pedido, df.id_detalle_pedido::int) AS id_detalle_pedido,
+        COALESCE(df.id_pedido, dp_origen.id_pedido) AS id_pedido_origen,
         COALESCE(dfo.origen_snapshot, df.origen_snapshot) AS origen_snapshot,
         COALESCE(
           dfo.origen_snapshot->>'nombre_item',
@@ -174,6 +175,8 @@ export const resolveFacturaLinesForUpdate = async (client, idFactura) => {
       FROM public.detalle_facturas df
       LEFT JOIN public.detalle_facturas_origen dfo
         ON dfo.id_detalle_factura = df.id_detalle_factura
+      LEFT JOIN public.detalle_pedido dp_origen
+        ON dp_origen.id_detalle_pedido = COALESCE(dfo.id_detalle_pedido, df.id_detalle_pedido::int)
       LEFT JOIN public.productos prod
         ON prod.id_producto = COALESCE(dfo.id_producto, df.id_producto)
       LEFT JOIN public.recetas rec
@@ -404,6 +407,7 @@ export const resolveReversionLines = ({ tipoReversion, requestedLines, facturaLi
       id_producto: parsePositiveInt(line.id_producto),
       id_receta: parsePositiveInt(line.id_receta),
       id_detalle_pedido: parsePositiveInt(line.id_detalle_pedido),
+      id_pedido_origen: parsePositiveInt(line.id_pedido_origen),
       cantidad_vendida: soldQty,
       cantidad_revertida: requestedQty,
       precio_unitario_original: roundMoney(line.precio_unitario),

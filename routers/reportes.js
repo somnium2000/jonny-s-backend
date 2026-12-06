@@ -776,17 +776,20 @@ const buildReportPdfBuffer = ({ reportKey, payload, generatedBy = null }) => new
     reject(error);
   }
 });
-const buildVentasScopeWhere = ({ parsedFilters, scope, params }) => {
+const buildVentasScopeWhere = ({ parsedFilters, scope, params, paymentContext = false }) => {
   const where = [];
+  const accountDate = paymentContext ? 'fc.fecha_cobro' : 'f.fecha_hora_facturacion';
+  const accountCashBox = paymentContext ? 'fc.id_caja' : 'f.id_caja';
+  const accountActor = paymentContext ? 'fc.id_usuario_ejecutor' : 'f.id_usuario';
 
   if (parsedFilters.fecha_inicio) {
     params.push(parsedFilters.fecha_inicio);
-    where.push(`(COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion))::date >= $${params.length}::date`);
+    where.push(`(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN ${accountDate} ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date >= $${params.length}::date`);
   }
 
   if (parsedFilters.fecha_fin) {
     params.push(parsedFilters.fecha_fin);
-    where.push(`(COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion))::date <= $${params.length}::date`);
+    where.push(`(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN ${accountDate} ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date <= $${params.length}::date`);
   }
 
   if (parsedFilters.id_sucursal) {
@@ -807,17 +810,17 @@ const buildVentasScopeWhere = ({ parsedFilters, scope, params }) => {
 
   if (parsedFilters.id_caja) {
     params.push(parsedFilters.id_caja);
-    where.push(`f.id_caja = $${params.length}`);
+    where.push(`CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN ${accountCashBox} ELSE f.id_caja END = $${params.length}`);
   }
 
   if (parsedFilters.id_usuario) {
     params.push(parsedFilters.id_usuario);
-    where.push(`COALESCE(p.id_usuario, f.id_usuario) = $${params.length}`);
+    where.push(`CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN ${accountActor} ELSE COALESCE(p.id_usuario, f.id_usuario) END = $${params.length}`);
   }
 
   if (parsedFilters.estado) {
     params.push(`%${parsedFilters.estado}%`);
-    where.push(`COALESCE(ep.descripcion, 'VENTA DIRECTA') ILIKE $${params.length}`);
+    where.push(`COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') ILIKE $${params.length}`);
   }
 
   return {
@@ -827,7 +830,7 @@ const buildVentasScopeWhere = ({ parsedFilters, scope, params }) => {
   };
 };
 
-const getVentasResumen = async (req, res, filters, parsedFilters) => {
+export const getVentasResumen = async (req, res, filters, parsedFilters) => {
   const scope = await resolveRequestUserSucursalScope(req);
   const params = [];
 
@@ -838,19 +841,19 @@ const getVentasResumen = async (req, res, filters, parsedFilters) => {
   if (!parsedFilters.estado) {
     // AM: por defecto excluimos anuladas/canceladas; solo se incluyen con filtro de estado explícito.
     built.whereClause = built.whereClause
-      ? `${built.whereClause} AND COALESCE(ep.descripcion, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`
-      : `WHERE COALESCE(ep.descripcion, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`;
+      ? `${built.whereClause} AND COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`
+      : `WHERE COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`;
   }
 
   const detailQuery = `
     WITH ventas_base AS (
       SELECT
         f.id_factura,
-        COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion)::date AS fecha,
+        (CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.fecha_hora_facturacion ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date AS fecha,
         COALESCE(p.id_sucursal, f.id_sucursal) AS id_sucursal,
-        COALESCE(p.id_usuario, f.id_usuario) AS id_usuario,
+        CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END AS id_usuario,
         f.id_caja,
-        COALESCE(ep.descripcion, 'VENTA DIRECTA') AS estado_pedido,
+        COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') AS estado_pedido,
         COALESCE(p.sub_total, df_info.subtotal_neto, 0)::numeric(14,2) AS subtotal,
         COALESCE(df_info.descuento_total, 0)::numeric(14,2) AS descuentos,
         COALESCE(p.isv, COALESCE(f.isv_15, 0) + COALESCE(f.isv_18, 0), 0)::numeric(14,2) AS impuestos,
@@ -972,10 +975,10 @@ const getVentasResumen = async (req, res, filters, parsedFilters) => {
   });
 };
 
-const getVentasMetodosPago = async (req, res, filters, parsedFilters) => {
+export const getVentasMetodosPago = async (req, res, filters, parsedFilters) => {
   const scope = await resolveRequestUserSucursalScope(req);
   const params = [];
-  const built = buildVentasScopeWhere({ parsedFilters, scope, params });
+  const built = buildVentasScopeWhere({ parsedFilters, scope, params, paymentContext: true });
 
   if (built.forbidden) {
     return res.status(403).json({ error: true, message: 'No tiene sucursales asignadas para consultar este reporte.' });
@@ -984,8 +987,8 @@ const getVentasMetodosPago = async (req, res, filters, parsedFilters) => {
   if (!parsedFilters.estado) {
     // AM: por defecto excluimos anuladas/canceladas; solo se incluyen cuando estado viene informado.
     built.whereClause = built.whereClause
-      ? `${built.whereClause} AND COALESCE(ep.descripcion, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`
-      : `WHERE COALESCE(ep.descripcion, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`;
+      ? `${built.whereClause} AND COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`
+      : `WHERE COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`;
   }
 
   if (parsedFilters.metodo_pago) {
@@ -999,11 +1002,12 @@ const getVentasMetodosPago = async (req, res, filters, parsedFilters) => {
     WITH cobros_base AS (
       SELECT
         f.id_factura,
-        COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion)::date AS fecha,
+        (CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN fc.fecha_cobro ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date AS fecha,
         COALESCE(p.id_sucursal, f.id_sucursal) AS id_sucursal,
-        COALESCE(p.id_usuario, f.id_usuario) AS id_usuario,
-        f.id_caja,
-        COALESCE(ep.descripcion, 'VENTA DIRECTA') AS estado_pedido,
+        CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN fc.id_usuario_ejecutor ELSE COALESCE(p.id_usuario, f.id_usuario) END AS id_usuario,
+        CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN fc.id_caja ELSE f.id_caja END AS id_caja,
+        COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') AS estado_pedido,
+        fc.id_sesion_caja,
         cmp.id_metodo_pago,
         cmp.codigo AS metodo_pago_codigo,
         cmp.nombre AS metodo_pago_nombre,
@@ -1791,19 +1795,19 @@ const getInventarioKardex = async (req, res, filters, parsedFilters) => {
   });
 };
 
-const getVentasDescuentos = async (req, res, filters, parsedFilters) => {
+export const getVentasDescuentos = async (req, res, filters, parsedFilters) => {
   const scope = await resolveRequestUserSucursalScope(req);
   const params = [];
   const where = [];
 
   if (parsedFilters.fecha_inicio) {
     params.push(parsedFilters.fecha_inicio);
-    where.push(`(COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion))::date >= $${params.length}::date`);
+    where.push(`(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.fecha_hora_facturacion ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date >= $${params.length}::date`);
   }
 
   if (parsedFilters.fecha_fin) {
     params.push(parsedFilters.fecha_fin);
-    where.push(`(COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion))::date <= $${params.length}::date`);
+    where.push(`(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.fecha_hora_facturacion ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date <= $${params.length}::date`);
   }
 
   if (parsedFilters.id_sucursal) {
@@ -1827,15 +1831,15 @@ const getVentasDescuentos = async (req, res, filters, parsedFilters) => {
 
   if (parsedFilters.id_usuario) {
     params.push(parsedFilters.id_usuario);
-    where.push(`COALESCE(p.id_usuario, f.id_usuario) = $${params.length}`);
+    where.push(`CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END = $${params.length}`);
   }
 
   if (parsedFilters.estado) {
     params.push(`%${parsedFilters.estado}%`);
-    where.push(`COALESCE(ep.descripcion, 'VENTA DIRECTA') ILIKE $${params.length}`);
+    where.push(`COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') ILIKE $${params.length}`);
   } else {
     // AM: por defecto excluimos anuladas/canceladas para mantener el reporte limpio.
-    where.push(`COALESCE(ep.descripcion, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`);
+    where.push(`COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') !~* '(ANULAD|CANCELAD)'`);
   }
 
   if (parsedFilters.tipo_descuento) {
@@ -1857,7 +1861,7 @@ const getVentasDescuentos = async (req, res, filters, parsedFilters) => {
 
   const detailQuery = `
     SELECT
-      COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion)::date AS fecha,
+      (CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.fecha_hora_facturacion ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date AS fecha,
       COALESCE(p.id_sucursal, f.id_sucursal) AS id_sucursal,
       COALESCE(s.nombre_sucursal, 'Sin sucursal') AS sucursal,
       f.id_caja,
@@ -1866,10 +1870,10 @@ const getVentasDescuentos = async (req, res, filters, parsedFilters) => {
         WHEN COALESCE(c.codigo_caja, '') = '' THEN COALESCE(c.nombre_caja, 'Caja')
         ELSE CONCAT(c.codigo_caja, ' - ', COALESCE(c.nombre_caja, 'Caja'))
       END AS caja,
-      COALESCE(p.id_usuario, f.id_usuario) AS id_usuario,
+      CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END AS id_usuario,
       COALESCE(u.nombre_usuario, 'Sin usuario') AS usuario,
       f.id_factura,
-      f.id_pedido,
+      COALESCE(df.id_pedido, f.id_pedido) AS id_pedido,
       COALESCE(
         NULLIF(trim(concat_ws(' ', per.nombre, per.apellido)), ''),
         emp.nombre_empresa,
@@ -1882,18 +1886,18 @@ const getVentasDescuentos = async (req, res, filters, parsedFilters) => {
       COALESCE(d.monto_descuento, 0)::numeric(14,2) AS descuento,
       COALESCE(df.sub_total, 0)::numeric(14,2) AS subtotal_linea,
       COALESCE(df.total_detalle, 0)::numeric(14,2) AS total_linea,
-      COALESCE(ep.descripcion, 'VENTA DIRECTA') AS estado
+      COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') AS estado
     FROM facturas f
     INNER JOIN detalle_facturas df ON df.id_factura = f.id_factura
     INNER JOIN descuentos d ON d.id_descuento = df.id_descuento
     LEFT JOIN productos prod ON prod.id_producto = df.id_producto
     LEFT JOIN descuentos_catalogos dc ON dc.id_descuento_catalogo = d.id_descuento_catalogo
     LEFT JOIN tipo_descuentos td ON td.id_tipo_descuento = dc.id_tipo_descuento
-    LEFT JOIN pedidos p ON p.id_pedido = f.id_pedido
+    LEFT JOIN pedidos p ON p.id_pedido = COALESCE(df.id_pedido, f.id_pedido)
     LEFT JOIN estados_pedido ep ON ep.id_estado_pedido = p.id_estado_pedido
     LEFT JOIN sucursales s ON s.id_sucursal = COALESCE(p.id_sucursal, f.id_sucursal)
     LEFT JOIN cajas c ON c.id_caja = f.id_caja
-    LEFT JOIN usuarios u ON u.id_usuario = COALESCE(p.id_usuario, f.id_usuario)
+    LEFT JOIN usuarios u ON u.id_usuario = CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END
     LEFT JOIN clientes cl ON cl.id_cliente = COALESCE(p.id_cliente, f.id_cliente)
     LEFT JOIN personas per ON per.id_persona = cl.id_persona
     LEFT JOIN empresas emp ON emp.id_empresa = cl.id_empresa
@@ -1974,7 +1978,7 @@ const getVentasDescuentos = async (req, res, filters, parsedFilters) => {
   });
 };
 
-const getVentasItems = async (req, res, filters, parsedFilters) => {
+export const getVentasItems = async (req, res, filters, parsedFilters) => {
   const scope = await resolveRequestUserSucursalScope(req);
   const params = [];
   const where = [];
@@ -2067,7 +2071,7 @@ const getVentasItems = async (req, res, filters, parsedFilters) => {
   const query = `
     WITH ventas_directas_items AS (
       SELECT
-        COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion)::date AS fecha,
+        (CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.fecha_hora_facturacion ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date AS fecha,
         COALESCE(p.id_sucursal, f.id_sucursal) AS id_sucursal,
         COALESCE(s.nombre_sucursal, 'Sin sucursal') AS sucursal,
         f.id_caja,
@@ -2076,11 +2080,11 @@ const getVentasItems = async (req, res, filters, parsedFilters) => {
           WHEN COALESCE(c.codigo_caja, '') = '' THEN COALESCE(c.nombre_caja, 'Caja')
           ELSE CONCAT(c.codigo_caja, ' - ', COALESCE(c.nombre_caja, 'Caja'))
         END AS caja,
-        COALESCE(p.id_usuario, f.id_usuario) AS id_usuario,
+        CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END AS id_usuario,
         COALESCE(u.nombre_usuario, 'Sin usuario') AS usuario,
         f.id_factura,
         COALESCE(df.id_pedido, f.id_pedido) AS id_pedido,
-        COALESCE(ep.descripcion, 'VENTA DIRECTA') AS estado,
+        COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') AS estado,
         'PRODUCTO'::text AS tipo_item,
         prod.id_producto AS id_item,
         COALESCE(prod.nombre_producto, CONCAT('Producto #', prod.id_producto)) AS nombre_item,
@@ -2103,11 +2107,11 @@ const getVentasItems = async (req, res, filters, parsedFilters) => {
       LEFT JOIN estados_pedido ep ON ep.id_estado_pedido = p.id_estado_pedido
       LEFT JOIN sucursales s ON s.id_sucursal = COALESCE(p.id_sucursal, f.id_sucursal)
       LEFT JOIN cajas c ON c.id_caja = f.id_caja
-      LEFT JOIN usuarios u ON u.id_usuario = COALESCE(p.id_usuario, f.id_usuario)
+      LEFT JOIN usuarios u ON u.id_usuario = CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END
     ),
     ventas_pedido_items AS (
       SELECT
-        COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion)::date AS fecha,
+        (CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.fecha_hora_facturacion ELSE COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) END)::date AS fecha,
         COALESCE(p.id_sucursal, f.id_sucursal) AS id_sucursal,
         COALESCE(s.nombre_sucursal, 'Sin sucursal') AS sucursal,
         f.id_caja,
@@ -2116,11 +2120,11 @@ const getVentasItems = async (req, res, filters, parsedFilters) => {
           WHEN COALESCE(c.codigo_caja, '') = '' THEN COALESCE(c.nombre_caja, 'Caja')
           ELSE CONCAT(c.codigo_caja, ' - ', COALESCE(c.nombre_caja, 'Caja'))
         END AS caja,
-        COALESCE(p.id_usuario, f.id_usuario) AS id_usuario,
+        CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END AS id_usuario,
         COALESCE(u.nombre_usuario, 'Sin usuario') AS usuario,
         f.id_factura,
         p.id_pedido,
-        COALESCE(ep.descripcion, 'VENTA DIRECTA') AS estado,
+        COALESCE(CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE ep.descripcion END, 'VENTA DIRECTA') AS estado,
         CASE
           WHEN dp.id_producto IS NOT NULL THEN 'PRODUCTO'
           WHEN dp.id_receta IS NOT NULL THEN 'RECETA'
@@ -2203,6 +2207,7 @@ const getVentasItems = async (req, res, filters, parsedFilters) => {
         COALESCE(dp.total_pedido, 0)::numeric(14,2) AS total
       FROM facturas f
       INNER JOIN pedidos p ON p.id_pedido = f.id_pedido
+        OR (f.id_cuenta_abierta IS NOT NULL AND p.id_cuenta_abierta = f.id_cuenta_abierta)
       INNER JOIN detalle_pedido dp ON dp.id_pedido = p.id_pedido
       LEFT JOIN productos prod ON prod.id_producto = dp.id_producto
       LEFT JOIN categorias_productos cp ON cp.id_categoria_producto = prod.id_categoria_producto
@@ -2211,7 +2216,8 @@ const getVentasItems = async (req, res, filters, parsedFilters) => {
       LEFT JOIN estados_pedido ep ON ep.id_estado_pedido = p.id_estado_pedido
       LEFT JOIN sucursales s ON s.id_sucursal = COALESCE(p.id_sucursal, f.id_sucursal)
       LEFT JOIN cajas c ON c.id_caja = f.id_caja
-      LEFT JOIN usuarios u ON u.id_usuario = COALESCE(p.id_usuario, f.id_usuario)
+      LEFT JOIN usuarios u ON u.id_usuario = CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN f.id_usuario ELSE COALESCE(p.id_usuario, f.id_usuario) END
+      WHERE f.id_cuenta_abierta IS NULL OR dp.id_receta IS NOT NULL
     ),
     base AS (
       SELECT * FROM ventas_directas_items

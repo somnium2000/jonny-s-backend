@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-  returnInventoryForReversionLine,
-  returnInventoryForReversionLines
+  returnInventoryForReversionLine as returnLineWithResolvedPolicy,
+  returnInventoryForReversionLines as returnLinesWithResolvedPolicy
 } from '../../routers/ventas/services/ventasReversionInventoryService.js';
+
+// La política vigente resuelve movimientos y decisión antes del escritor.
+const withResolvedPolicy = (client, line) => ({ ...line,
+  devuelve_inventario: line.devuelve_inventario ?? true,
+  movimientosOriginales: line.movimientosOriginales
+    ?? client.originalsByDetallePedido?.[line.id_detalle_pedido] ?? []
+});
+const returnInventoryForReversionLine = (args) => returnLineWithResolvedPolicy({
+  ...args, line: withResolvedPolicy(args.client, args.line)
+});
+const returnInventoryForReversionLines = (args) => returnLinesWithResolvedPolicy({
+  ...args, reversionLines: args.reversionLines.map((line) => withResolvedPolicy(args.client, line))
+});
 
 const tupleKey = ({ idDetallePedido, idAlmacen, idProducto, idInsumo, origenConsumo }) =>
   `${idDetallePedido}:${idAlmacen}:${idProducto || 0}:${idInsumo || 0}:${origenConsumo || ''}`;
@@ -18,8 +31,10 @@ const tupleKey = ({ idDetallePedido, idAlmacen, idProducto, idInsumo, origenCons
 const createInventoryMockClient = ({ originalsByDetallePedido = {} } = {}) => {
   const inserted = [];
   const returnedByTuple = new Map();
+  const returnedByMovementId = new Map();
 
   const client = {
+    originalsByDetallePedido,
     async query(sql, params = []) {
       const text = String(sql);
 
@@ -35,9 +50,7 @@ const createInventoryMockClient = ({ originalsByDetallePedido = {} } = {}) => {
       }
 
       if (/COALESCE\(SUM\(cantidad\), 0\)/.test(text)) {
-        const [, idDetallePedido, idAlmacen, idProducto, idInsumo, origenConsumo] = params;
-        const key = tupleKey({ idDetallePedido, idAlmacen, idProducto, idInsumo, origenConsumo });
-        return { rows: [{ total: returnedByTuple.get(key) || 0 }] };
+        return { rows: [{ total: returnedByMovementId.get(Number(params[1])) || 0 }] };
       }
 
       if (/INSERT INTO public\.movimientos_inventario/.test(text)) {
@@ -45,6 +58,9 @@ const createInventoryMockClient = ({ originalsByDetallePedido = {} } = {}) => {
         inserted.push({ cantidad, idAlmacen, idProducto, idInsumo, idDetallePedido, origenConsumo });
         const key = tupleKey({ idDetallePedido, idAlmacen, idProducto, idInsumo, origenConsumo });
         returnedByTuple.set(key, (returnedByTuple.get(key) || 0) + Number(cantidad));
+        const idMovimientoOrigen = Number(params[8]);
+        returnedByMovementId.set(idMovimientoOrigen,
+          (returnedByMovementId.get(idMovimientoOrigen) || 0) + Number(cantidad));
         return { rowCount: 1, rows: [] };
       }
 

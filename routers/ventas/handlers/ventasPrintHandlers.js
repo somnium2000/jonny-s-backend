@@ -537,6 +537,10 @@ export const getVentaKitchenComandaByIdHandler = async (req, res) => {
     if (result.status !== 200) {
       return res.status(result.status).json(result.body);
     }
+    if (result.body?.id_cuenta_abierta) {
+      return res.status(409).json({ error: true, code: 'CUENTA_COMANDA_POR_PEDIDO',
+        message: 'Imprime cada comanda desde el pedido nuevo de la cuenta.' });
+    }
 
     const printerConfig = await obtenerConfiguracionImpresorasRuntime({
       idSucursal: result.body?.id_sucursal,

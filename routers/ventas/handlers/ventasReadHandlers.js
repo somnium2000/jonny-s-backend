@@ -293,6 +293,29 @@ export const buildVentaDetailPayloadForScope = async ({
     })
     : [];
 
+  if (venta.id_cuenta_abierta) {
+    const accountOrders = await queryRunner.query(
+      `SELECT p.id_pedido,p.fecha_hora_pedido,p.total::text AS total
+         FROM public.pedidos p WHERE p.id_cuenta_abierta=$1 ORDER BY p.id_pedido`,
+      [venta.id_cuenta_abierta]
+    );
+    const charges = await queryRunner.query(
+      `SELECT fc.id_factura_cobro,fc.monto::text AS monto,fc.referencia,
+              fc.id_sesion_caja,cmp.id_metodo_pago,cmp.codigo AS metodo_pago
+         FROM public.facturas_cobros fc
+         JOIN public.cat_metodos_pago cmp ON cmp.id_metodo_pago=fc.id_metodo_pago
+        WHERE fc.id_factura=$1 ORDER BY fc.id_factura_cobro`,[venta.id_factura]
+    );
+    const detail = await fetchKitchenSaleDetailRows(queryRunner,venta.id_factura);
+    const extras = await fetchDetalleFacturaExtras(queryRunner,detail.rows.map((row)=>row.id_detalle));
+    const items = buildKitchenSaleDetailItems(detail.rows,{allowHistoricalQuantityInference})
+      .map((item)=>attachDetailExtras(item,extras.get(Number(item.id_detalle))||[],{normalizeStandaloneExtras}));
+    return { status:200, body:{...venta,numero_venta:resolveVentaNumero(venta),
+      metodo_pago:venta.metodo_pago||null,items,
+      pedidos:accountOrders.rows,cobros:charges.rows,cuenta_dividida:null,
+      reversiones} };
+  }
+
   if (venta.id_pedido) {
     const pedidoItemsResult = await fetchKitchenSaleDetailRows(queryRunner, venta.id_factura);
     const detalleFacturaExtrasById = await fetchDetalleFacturaExtras(

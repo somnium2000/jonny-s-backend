@@ -23,7 +23,7 @@ describe('GET /ventas/pedidos-pendientes — Escenario A/C/D: el saldo financier
     const fnBody = source.slice(fnStart, fnStart + 6000);
     assert.doesNotMatch(fnBody, /cobrableFacturaScopeSql/, 'la variable/condicion que bloqueaba pedidos con factura parcial debe estar eliminada');
     assert.doesNotMatch(fnBody, /hasPendingSplitDivisionSql/, 'ya no debe exigir una fila PENDIENTE en ventas_cuenta_divisiones para considerar el pedido cobrable');
-    assert.match(fnBody, /const filters = \[\s*'UPPER\(TRIM\(ppc\.estado_pago_codigo\)\) = \$1',\s*'COALESCE\(ppc\.monto_pendiente, 0\) > 0'\s*\];/);
+    assert.match(fnBody, /const filters = \[\s*'UPPER\(TRIM\(ppc\.estado_pago_codigo\)\) = \$1',\s*'COALESCE\(ppc\.monto_pendiente, 0\) > 0',\s*'p\.id_cuenta_abierta IS NULL'\s*\];/);
   });
 
   it('el listado usa el arreglo compartido EXCLUDED_PEDIDOS_PENDIENTES_ESTADOS (nunca uno literal duplicado)', () => {
