@@ -873,6 +873,31 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     }
   });
 
+  await t.test('Caja envía una receta MENU recién pagada a Cocina y el replay no descuenta', async () => {
+    const key = 'pm-g-receta-caja';
+    const id = await postProducts(key, {
+      tipo_pedido: 'dine-in', total: 40.10,
+      items: [{ id_detalle_menu: 9, cantidad: 1, salsas_por_unidad: [{ id_salsa: 31, cantidad: 1 }] }]
+    });
+    const payment = { id_metodo_pago: 1, monto_recibido: 40.10, monto_confirmado: 40.10 };
+    const sale = await payAtRegister(id, key + '-caja', payment);
+    assert.equal(sale.status, 201, JSON.stringify(sale.body));
+    const { rows: [state] } = await query(`SELECT replace(ep.descripcion, ' ', '_') AS estado, p.visible_en_cocina_at IS NOT NULL AS visible
+      FROM pedidos p JOIN estados_pedido ep USING(id_estado_pedido) WHERE p.id_pedido=$1`, [id]);
+    assert.deepEqual(state, { estado: 'EN_COCINA', visible: true });
+    assert.deepEqual(await productMovements(id), []);
+    assert.equal((await prepare(id)).status, 200);
+    assert.equal((await prepare(id, 'LISTO_PARA_ENTREGA')).status, 200);
+    const movements = await productMovements(id);
+    assert.ok(movements.length > 0);
+    const replay = await payAtRegister(id, key + '-caja', payment);
+    assert.equal(replay.body.idempotent_replay, true);
+    assert.equal(replay.body.id_factura, sale.body.id_factura);
+    assert.deepEqual(await productMovements(id), movements);
+    const delivery = await request('/ventas/pedidos-menu/' + id + '/estado', { method: 'PUT', data: { estado_destino: 'COMPLETADO' } });
+    assert.equal(delivery.status, 200, JSON.stringify(delivery.body));
+  });
+
   await t.test('el importe confirmado incorrecto revierte también las divisiones recién propuestas', async () => {
     const key = 'pm-g-importe-dividido';
     const id = await postProducts(key, { items: [product(1), { id_detalle_menu: 8, cantidad: 1 }] });
@@ -965,6 +990,9 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     assert.equal(results.filter(({ body }) => body.idempotent_replay).length, 1);
     assert.equal(final.estado_pago, 'PAGADO_CONFIRMADO');
     assert.equal(final.monto_pendiente, 0);
+    const { rows: [state] } = await query(`SELECT replace(ep.descripcion, ' ', '_') AS estado, p.visible_en_cocina_at AS visible
+      FROM pedidos p JOIN estados_pedido ep USING(id_estado_pedido) WHERE p.id_pedido=$1`, [id]);
+    assert.deepEqual(state, { estado: 'LISTO_PARA_ENTREGA', visible: null });
     assert.equal((await payAtRegister(id, key + '-otra', splitPayment(last))).status, 409);
     assert.deepEqual((await registeredSale(id)).map(({ monto }) => monto), [25, 25]);
     assert.deepEqual((await productMovements(id)).map(({ id_detalle_pedido, cantidad }) => [id_detalle_pedido, cantidad]),

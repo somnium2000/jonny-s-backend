@@ -10150,16 +10150,16 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
     }
 
     if (pedidoPagadoCompleto) {
-      if (normalizePedidoCatalogCode(pedido.origen_pedido) === 'MENU') {
+      if (isMenuOrder) {
         const routing = await readPedidoOperationalRouting({ client, idPedido });
+        if (routing.requiere_revision) {
+          throw {
+            httpStatus: 409,
+            code: 'VENTAS_PEDIDO_RUTEO_INVALIDO',
+            publicMessage: 'Revisa el detalle del pedido antes de completar el cobro.'
+          };
+        }
         if (!routing.items_preparables.length) {
-          if (routing.requiere_revision) {
-            throw {
-              httpStatus: 409,
-              code: 'VENTAS_PEDIDO_RUTEO_INVALIDO',
-              publicMessage: 'Revisa el detalle del pedido antes de completar el cobro.'
-            };
-          }
           // El pedido sigue bloqueado por pedido_locked durante el descuento y el cobro.
           inventoryOutcome = await validarYDescontarInventarioCajaPedido({
             client,
@@ -10227,6 +10227,9 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
         }
       }
       await updatePedidoLegacyPagoConfirmado({ client, idPedido, userId });
+      if (isMenuOrder) {
+        await applyPedidoInitialOperationalRouting({ client, idPedido });
+      }
       // Reserva durable de fidelizacion DENTRO de esta transaccion (aislada en
       // su propio SAVEPOINT: nunca lanza ni aborta el pago). Solo cuando el
       // pedido quedo completamente pagado; un pago parcial no reserva.
