@@ -17,6 +17,16 @@ const ERROR_CODE_BY_STATUS = Object.freeze({
 const FALLBACK_SERVER_ERROR_MESSAGE =
   'No se pudo procesar la solicitud en este momento. Intenta nuevamente.';
 
+const ORDER_REVIEW_REASONS = new Set([
+  'TOTAL_REQUIRED', 'TOTAL_CHANGED', 'CATALOG_CHANGED', 'STOCK_UNAVAILABLE', 'CHECKOUT_UNAVAILABLE'
+]);
+
+export const buildPublicOrderReviewError = (reason, message) =>
+  Object.assign(new Error(message), { status: 400, publicOrderReview: reason });
+
+export const isPublicOrderReviewError = (error) =>
+  error?.status === 400 && ORDER_REVIEW_REASONS.has(error.publicOrderReview);
+
 const normalizeCompactText = (value, maxLength = 160) => {
   const normalized = String(value ?? '')
     .trim()
@@ -137,6 +147,7 @@ export const sendPublicMenuError = (
     ok: false,
     code: resolvedCode,
     message: resolvedMessage,
-    request_id: requestId
+    request_id: requestId,
+    ...(isPublicOrderReviewError(error) ? { review_reason: error.publicOrderReview } : {})
   });
 };

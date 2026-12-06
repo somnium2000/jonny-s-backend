@@ -1,4 +1,6 @@
 import pool from '../../config/db-connection.js';
+import { PEDIDO_PENDIENTE_ESTADO_PAGO } from '../ventas/constants.js';
+import { buildPublicOrderReviewError } from './publicMenuResponse.js';
 
 // Tipo canonico usado por todo el modulo para no depender de literales sueltas.
 export const PUBLIC_ITEM_TYPES = Object.freeze({
@@ -9,7 +11,7 @@ export const PUBLIC_ITEM_TYPES = Object.freeze({
 // Verifica si una columna existe para mantener compatibilidad con esquemas legacy.
 const schemaColumnCache = new Map();
 
-const hasColumn = async (tableName, columnName) => {
+const hasColumn = async (tableName, columnName, db = pool) => {
   const cacheKey = `${String(tableName || '').trim().toLowerCase()}.${String(columnName || '').trim().toLowerCase()}`;
   if (schemaColumnCache.has(cacheKey)) {
     return schemaColumnCache.get(cacheKey);
@@ -24,19 +26,19 @@ const hasColumn = async (tableName, columnName) => {
     LIMIT 1;
   `;
 
-  const result = await pool.query(query, [tableName, columnName]);
+  const result = await db.query(query, [tableName, columnName]);
   const exists = result.rowCount > 0;
   schemaColumnCache.set(cacheKey, exists);
   return exists;
 };
 
-const hasTable = async (tableName) => {
+const hasTable = async (tableName, db = pool) => {
   const cacheKey = `table.${String(tableName || '').trim().toLowerCase()}`;
   if (schemaColumnCache.has(cacheKey)) {
     return schemaColumnCache.get(cacheKey);
   }
 
-  const result = await pool.query(
+  const result = await db.query(
     `
       SELECT 1
       FROM information_schema.tables
@@ -432,11 +434,11 @@ export const fetchCatalogRowsByMenuQuery = async (idMenu, idSucursal, db = pool)
     hasDetalleVisibleColumn,
     hasRecipeAssignmentTable
   ] = await Promise.all([
-    hasColumn('productos', 'id_archivo_imagen_principal'),
-    hasColumn('detalle_menu', 'id_receta'),
-    hasColumn('detalle_menu', 'precio_publico'),
-    hasColumn('detalle_menu', 'visible'),
-    hasTable('menu_receta_almacenes')
+    hasColumn('productos', 'id_archivo_imagen_principal', db),
+    hasColumn('detalle_menu', 'id_receta', db),
+    hasColumn('detalle_menu', 'precio_publico', db),
+    hasColumn('detalle_menu', 'visible', db),
+    hasTable('menu_receta_almacenes', db)
   ]);
 
   const query = buildCatalogSql({
@@ -465,29 +467,16 @@ export const fetchPublicMenuExtrasByRecipeIdsQuery = async (recipeIds = [], idSu
   const ids = [...new Set((Array.isArray(recipeIds) ? recipeIds : [])
     .map((value) => Number.parseInt(String(value ?? ''), 10))
     .filter((value) => Number.isInteger(value) && value > 0))];
-
-  if (ids.length === 0) return [];
+  const branchId = Number(idSucursal);
+  if (ids.length === 0 || !Number.isSafeInteger(branchId) || branchId <= 0) return [];
 
   const [hasExtrasTable, hasRecipeLinkTable, hasExtraAssignmentsTable] = await Promise.all([
-    hasTable('menu_extras'),
-    hasTable('menu_extra_receta'),
-    hasTable('menu_extra_almacenes')
+    hasTable('menu_extras', db),
+    hasTable('menu_extra_receta', db),
+    hasTable('menu_extra_almacenes', db)
   ]);
 
-  if (!hasExtrasTable || !hasRecipeLinkTable) return [];
-  const branchId = Number.isInteger(Number(idSucursal)) && Number(idSucursal) > 0 ? Number(idSucursal) : null;
-  const assignmentJoin = hasExtraAssignmentsTable && branchId
-    ? `
-      INNER JOIN menu_extra_almacenes mea
-        ON mea.id_extra = me.id_extra
-       AND COALESCE(mea.estado, true) = true
-      INNER JOIN almacenes a
-        ON a.id_almacen = mea.id_almacen
-       AND COALESCE(a.estado, true) = true
-       AND a.id_sucursal = $2
-    `
-    : '';
-  const params = branchId && hasExtraAssignmentsTable ? [ids, branchId] : [ids];
+  if (!hasExtrasTable || !hasRecipeLinkTable || !hasExtraAssignmentsTable) return [];
 
   const result = await db.query(
     `
@@ -502,12 +491,18 @@ export const fetchPublicMenuExtrasByRecipeIdsQuery = async (recipeIds = [], idSu
       INNER JOIN menu_extras me
         ON me.id_extra = mer.id_extra
        AND COALESCE(me.estado, true) = true
-      ${assignmentJoin}
+      INNER JOIN menu_extra_almacenes mea
+        ON mea.id_extra = me.id_extra
+       AND COALESCE(mea.estado, true) = true
+      INNER JOIN almacenes a
+        ON a.id_almacen = mea.id_almacen
+       AND COALESCE(a.estado, true) = true
+       AND a.id_sucursal = $2
       WHERE mer.id_receta = ANY($1::int[])
         AND COALESCE(mer.estado, true) = true
       ORDER BY mer.id_receta ASC, orden ASC, me.nombre ASC;
     `,
-    params
+    [ids, branchId]
   );
 
   return result.rows;
@@ -522,11 +517,11 @@ export const fetchCatalogItemByIdQuery = async ({ idMenu, idDetalleMenu, idSucur
     hasDetalleVisibleColumn,
     hasRecipeAssignmentTable
   ] = await Promise.all([
-    hasColumn('productos', 'id_archivo_imagen_principal'),
-    hasColumn('detalle_menu', 'id_receta'),
-    hasColumn('detalle_menu', 'precio_publico'),
-    hasColumn('detalle_menu', 'visible'),
-    hasTable('menu_receta_almacenes')
+    hasColumn('productos', 'id_archivo_imagen_principal', db),
+    hasColumn('detalle_menu', 'id_receta', db),
+    hasColumn('detalle_menu', 'precio_publico', db),
+    hasColumn('detalle_menu', 'visible', db),
+    hasTable('menu_receta_almacenes', db)
   ]);
 
   const query = buildCatalogSql({
@@ -547,7 +542,7 @@ export const fetchCatalogItemByIdQuery = async ({ idMenu, idDetalleMenu, idSucur
 export const fetchRecipeAvailabilityQuery = async (recipeIds = [], idSucursal = null, db = pool) => {
   if (!Array.isArray(recipeIds) || recipeIds.length === 0) return [];
   const branchId = Number.isInteger(Number(idSucursal)) && Number(idSucursal) > 0 ? Number(idSucursal) : null;
-  const hasRecipeAssignmentTable = await hasTable('menu_receta_almacenes');
+  const hasRecipeAssignmentTable = await hasTable('menu_receta_almacenes', db);
   const recipeAssignmentDisponibleExpr = hasRecipeAssignmentTable
     ? `
       EXISTS (
@@ -788,13 +783,26 @@ export const hasPossiblePublicOrderMatchQuery = async (client, { idCliente, idem
       FROM pedidos p
       WHERE p.id_cliente = $1
         AND COALESCE(p.origen_pedido, 'MENU') = 'MENU'
-        AND p.descripcion_pedido ILIKE $2
+        AND POSITION($2 IN LOWER(p.descripcion_pedido)) > 0
       LIMIT 1;
     `,
-    [idCliente, `%idem:${idempotencyKey}%`]
+    [idCliente, `idem:${idempotencyKey}`]
   );
   return rows.length > 0;
 };
+
+// Un marcador válido ocupa el primer campo después de la cabecera del pedido web.
+const publicOrderMarkerJoin = (parameter) => `
+  CROSS JOIN LATERAL (
+    SELECT
+      COUNT(*) > 1 AS ambiguous,
+      BOOL_OR(SPLIT_PART(
+        SUBSTR(p.descripcion_pedido, header.pos + LENGTH('] pedido web | ')), ' | ', 1
+      ) = ${parameter}) AS matches
+    FROM GENERATE_SERIES(3, 62) AS header(pos)
+    WHERE SUBSTR(p.descripcion_pedido, header.pos, LENGTH('] pedido web | ')) = '] pedido web | '
+  ) marker
+`;
 
 // Busca un pedido ya creado con la misma llave de idempotencia para devolver respuesta estable en reintentos.
 export const fetchPedidoByIdempotencyKeyQuery = async (
@@ -812,23 +820,31 @@ export const fetchPedidoByIdempotencyKeyQuery = async (
         p.fecha_hora_pedido,
         p.validacion_pago_vence_at,
         p.descripcion_pedido,
-        p.total
+        p.total,
+        marker.ambiguous
       FROM pedidos p
+      ${publicOrderMarkerJoin('$3')}
       WHERE p.id_cliente = $1
         AND p.id_sucursal = $2
         AND COALESCE(p.origen_pedido, 'MENU') = 'MENU'
-        AND p.descripcion_pedido ILIKE $3
-      ORDER BY p.id_pedido DESC
-      LIMIT 1;
+        AND LEFT(p.descripcion_pedido, 1) = '['
+        AND marker.matches
+      LIMIT 2;
     `,
     [
       Number(idCliente),
       Number(idSucursal),
-      `%idem:${String(idempotencyKey)}%`
+      `idem:${idempotencyKey}`
     ]
   );
 
-  return result.rows[0] || null;
+  const [order] = result.rows;
+  if (result.rows.length > 1 || order?.ambiguous) {
+    const error = new Error('No se pudo determinar un único pedido para esa llave.');
+    error.status = 409;
+    throw error;
+  }
+  return order || null;
 };
 
 // La descripción creada por el menú comienza con [origen] pedido web, con origen de 1 a 60 caracteres.
@@ -855,15 +871,7 @@ const fetchPublicOrderExactMatchesQuery = async (db, { idCliente, idSucursal, id
         ORDER BY ppc.id_pedido_pago_control DESC
         LIMIT 1
       ) pago ON true
-      CROSS JOIN LATERAL (
-        SELECT
-          COUNT(*) > 1 AS ambiguous,
-          BOOL_OR(SPLIT_PART(
-            SUBSTR(p.descripcion_pedido, header.pos + LENGTH('] pedido web | ')), ' | ', 1
-          ) = ${scopedToBranch ? '$3' : '$2'}) AS matches
-        FROM GENERATE_SERIES(3, 62) AS header(pos)
-        WHERE SUBSTR(p.descripcion_pedido, header.pos, LENGTH('] pedido web | ')) = '] pedido web | '
-      ) marker
+      ${publicOrderMarkerJoin(scopedToBranch ? '$3' : '$2')}
       WHERE p.id_cliente = $1
         ${scopedToBranch ? 'AND p.id_sucursal = $2' : ''}
         AND ${originCondition}
@@ -890,11 +898,11 @@ export const insertPublicPedidoQuery = async (client, payload, { hasColumnFn = h
     hasVisibleEnCocinaAtColumn,
     hasCanalColumn
   ] = await Promise.all([
-    hasColumnFn('pedidos', 'estado_pago'),
-    hasColumnFn('pedidos', 'tipo_entrega'),
-    hasColumnFn('pedidos', 'validacion_pago_vence_at'),
-    hasColumnFn('pedidos', 'visible_en_cocina_at'),
-    hasColumnFn('pedidos', 'canal')
+    hasColumnFn('pedidos', 'estado_pago', client),
+    hasColumnFn('pedidos', 'tipo_entrega', client),
+    hasColumnFn('pedidos', 'validacion_pago_vence_at', client),
+    hasColumnFn('pedidos', 'visible_en_cocina_at', client),
+    hasColumnFn('pedidos', 'canal', client)
   ]);
 
   const columns = ['fecha_hora_pedido'];
@@ -973,17 +981,17 @@ export const resolvePublicOrderCatalogContextQuery = async (client, { tipoPedido
     hasMotivosPagoPendiente,
     hasDeliveryEstados
   ] = await Promise.all([
-    hasTableFn('cat_pedidos_canales'),
-    hasTableFn('cat_pedidos_modalidades_entrega'),
-    hasTableFn('cat_pedidos_estados_pago'),
-    hasTableFn('cat_pedidos_motivos_pago_pendiente'),
-    hasTableFn('cat_delivery_estados')
+    hasTableFn('cat_pedidos_canales', client),
+    hasTableFn('cat_pedidos_modalidades_entrega', client),
+    hasTableFn('cat_pedidos_estados_pago', client),
+    hasTableFn('cat_pedidos_motivos_pago_pendiente', client),
+    hasTableFn('cat_delivery_estados', client)
   ]);
   const normalizedTipoPedido = String(tipoPedido || '').trim().toLowerCase();
   const canalCode = 'MENU_PUBLICO';
   const estadoPagoPendienteCandidates = [
+    PEDIDO_PENDIENTE_ESTADO_PAGO,
     'PENDIENTE_VALIDACION',
-    'PENDIENTE_PAGO',
     'VALIDACION_PAGO',
     'PAGO_PENDIENTE',
     'PENDIENTE'
@@ -1061,9 +1069,9 @@ export const resolvePublicOrderCatalogContextQuery = async (client, { tipoPedido
 
   if (hasMotivosPagoPendiente) {
     const [hasCodigoMotivo, hasNombreMotivo, hasDescripcionMotivo] = await Promise.all([
-      hasColumn('cat_pedidos_motivos_pago_pendiente', 'codigo'),
-      hasColumn('cat_pedidos_motivos_pago_pendiente', 'nombre'),
-      hasColumn('cat_pedidos_motivos_pago_pendiente', 'descripcion')
+      hasColumn('cat_pedidos_motivos_pago_pendiente', 'codigo', client),
+      hasColumn('cat_pedidos_motivos_pago_pendiente', 'nombre', client),
+      hasColumn('cat_pedidos_motivos_pago_pendiente', 'descripcion', client)
     ]);
     const predicates = [];
     if (hasCodigoMotivo) predicates.push('UPPER(TRIM(codigo)) = ANY($1::text[])');
@@ -1107,7 +1115,7 @@ export const resolvePublicOrderCatalogContextQuery = async (client, { tipoPedido
 };
 
 export const insertPublicPedidoContactoQuery = async (client, { idPedido, contacto }) => {
-  if (!(await hasTable('pedidos_contacto'))) return false;
+  if (!(await hasTable('pedidos_contacto', client))) return false;
 
   const [
     hasNombreContacto,
@@ -1115,10 +1123,10 @@ export const insertPublicPedidoContactoQuery = async (client, { idPedido, contac
     hasTelefonoNormalizado,
     hasCorreo
   ] = await Promise.all([
-    hasColumn('pedidos_contacto', 'nombre_contacto'),
-    hasColumn('pedidos_contacto', 'telefono_contacto'),
-    hasColumn('pedidos_contacto', 'telefono_normalizado'),
-    hasColumn('pedidos_contacto', 'correo')
+    hasColumn('pedidos_contacto', 'nombre_contacto', client),
+    hasColumn('pedidos_contacto', 'telefono_contacto', client),
+    hasColumn('pedidos_contacto', 'telefono_normalizado', client),
+    hasColumn('pedidos_contacto', 'correo', client)
   ]);
   const columns = ['id_pedido'];
   const params = [idPedido];
@@ -1152,9 +1160,9 @@ export const insertPublicPedidoContextoQuery = async (client, {
   idModalidadEntrega,
   observacionContexto
 }) => {
-  if (!(await hasTable('pedidos_contexto')) || !idCanalPedido || !idModalidadEntrega) return false;
+  if (!(await hasTable('pedidos_contexto', client)) || !idCanalPedido || !idModalidadEntrega) return false;
 
-  const hasObservacionContexto = await hasColumn('pedidos_contexto', 'observacion_contexto');
+  const hasObservacionContexto = await hasColumn('pedidos_contexto', 'observacion_contexto', client);
   const columns = ['id_pedido', 'id_canal_pedido', 'id_modalidad_entrega'];
   const params = [idPedido, idCanalPedido, idModalidadEntrega];
   const values = ['$1', '$2', '$3'];
@@ -1183,22 +1191,20 @@ export const insertPublicPedidoPagoControlQuery = async (client, {
   total,
   observacionPago = null
 }) => {
-  if (!(await hasTable('pedidos_pago_control')) || !idEstadoPagoPedido) return false;
+  if (!(await hasTable('pedidos_pago_control', client)) || !idEstadoPagoPedido) return false;
 
   const [
     hasMotivoPagoPendiente,
     hasFechaPagoConfirmado,
     hasObservacionPago
   ] = await Promise.all([
-    hasColumn('pedidos_pago_control', 'id_motivo_pago_pendiente'),
-    hasColumn('pedidos_pago_control', 'fecha_pago_confirmado'),
-    hasColumn('pedidos_pago_control', 'observacion_pago')
+    hasColumn('pedidos_pago_control', 'id_motivo_pago_pendiente', client),
+    hasColumn('pedidos_pago_control', 'fecha_pago_confirmado', client),
+    hasColumn('pedidos_pago_control', 'observacion_pago', client)
   ]);
 
   if (hasMotivoPagoPendiente && !idMotivoPagoPendiente) {
-    const error = new Error('Configuracion incompleta: no existe motivo de pago pendiente para pedidos publicos.');
-    error.status = 409;
-    throw error;
+    throw buildPublicOrderReviewError('CHECKOUT_UNAVAILABLE', 'La sucursal no puede registrar pagos pendientes en este momento.');
   }
 
   const columns = [
@@ -1242,12 +1248,10 @@ export const insertPublicPedidoDeliveryQuery = async (client, {
   idEstadoDelivery,
   delivery
 }) => {
-  if (!(await hasTable('pedidos_delivery'))) return false;
+  if (!(await hasTable('pedidos_delivery', client))) return false;
 
   if (!idEstadoDelivery) {
-    const error = new Error('Configuracion incompleta: no existe estado inicial de delivery para pedidos publicos.');
-    error.status = 409;
-    throw error;
+    throw buildPublicOrderReviewError('CHECKOUT_UNAVAILABLE', 'La sucursal no puede registrar pedidos a domicilio en este momento.');
   }
 
   await client.query(
@@ -1278,9 +1282,12 @@ export const insertPublicPedidoDeliveryQuery = async (client, {
   return true;
 };
 
+export const canStorePublicOrderConfiguration = (client) =>
+  hasColumn('detalle_pedido', 'configuracion_menu', client);
+
 // Inserta una linea de detalle para pedido publico.
 export const insertPublicPedidoDetalleQuery = async (client, payload) => {
-  const hasConfiguracionMenuColumn = await hasColumn('detalle_pedido', 'configuracion_menu');
+  const hasConfiguracionMenuColumn = await canStorePublicOrderConfiguration(client);
 
   const columns = [
     'sub_total_pedido',

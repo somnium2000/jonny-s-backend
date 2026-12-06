@@ -76,10 +76,11 @@ export const getActiveMenuByBranchController = async (req, res) => {
 export const getPublicCatalogController = async (req, res) => {
   try {
     res.setHeader('Cache-Control', 'no-store');
-    const { idSucursal, tipoPedido } = req.publicMenu;
+    const { idSucursal, tipoPedido, forConfirmation } = req.publicMenu;
     const data = await getPublicCatalogService({
       idSucursal,
-      tipoPedido
+      tipoPedido,
+      forConfirmation
     });
 
     return res.status(200).json({
@@ -147,6 +148,7 @@ export const createPublicOrderController = async (req, res) => {
       tipoPedido,
       origen,
       idempotencyKey,
+      confirmedTotal,
       business,
       items,
       auth
@@ -156,6 +158,7 @@ export const createPublicOrderController = async (req, res) => {
       tipoPedido,
       origen,
       idempotencyKey,
+      confirmedTotal,
       business,
       items,
       auth

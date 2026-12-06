@@ -31,11 +31,10 @@ import {
   resolvePublicOrderCatalogContextQuery
 } from './publicMenuQueries.js';
 import { getPublicMenuHeroCarouselConfig } from '../../services/publicMenuHeroCarouselConfigService.js';
-import {
-  attachSalsaInventorySnapshotsToPublicLines,
-  resolveSalsasInventory
-} from '../ventas/services/salsasInventoryService.js';
+import { resolveSalsasInventory } from '../ventas/services/salsasInventoryService.js';
 import { fetchCoalescedPublicCatalog } from './publicMenuCatalogRequestCoalescer.js';
+import { validatePublicOrderInventory } from './publicMenuInventory.js';
+import { buildPublicOrderReviewError, isPublicOrderReviewError } from './publicMenuResponse.js';
 
 // Tabla de mensajes legibles para no exponer codigos internos al frontend.
 const AVAILABILITY_REASON_LABEL = Object.freeze({
@@ -68,16 +67,7 @@ const ORDER_STATE_ALIASES = Object.freeze([
   'por_pagar',
   'pendiente_por_pagar'
 ]);
-const HAMBURGUESA_KEYWORDS = Object.freeze(['hamburguesa', 'burger', 'smash']);
-const PUBLIC_EXTRA_OPTIONS = Object.freeze([
-  {
-    id_extra: 'hamb-extra-bacon',
-    codigo: 'extra_bacon',
-    nombre: 'Extra bacon',
-    precio_adicional: 30,
-    keywords: HAMBURGUESA_KEYWORDS
-  }
-]);
+const LEGACY_EXTRA_CODES = new Map([['hamb-extra-bacon', 'extra_bacon']]);
 const ORDER_TYPES_REQUIRING_TRANSFER_PROOF = new Set(['delivery']);
 const TRANSFER_METHOD_ALIASES = new Set(['transferencia', 'transferencia_bancaria', 'transfer']);
 const CASH_METHOD_ALIASES = new Set(['caja', 'efectivo', 'cash']);
@@ -171,12 +161,6 @@ const resolveRequiredSaucesByCatalog = ({ catalog = {}, quantity = 1 }) => {
   });
 };
 
-const hasAnyKeyword = (rawText, keywords = []) => {
-  const source = normalizeSearchText(rawText);
-  if (!source) return false;
-  return keywords.some((keyword) => source.includes(normalizeSearchText(keyword)));
-};
-
 const toUniquePositiveIntArray = (values = []) => (
   [...new Set(
     (Array.isArray(values) ? values : [])
@@ -199,6 +183,13 @@ const toPositiveInt = (value) => {
 };
 
 const roundMoney = (value) => Number(Number(value || 0).toFixed(2));
+const toOrderCents = (value) => {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  const match = String(value).trim().match(/^(\d+)(?:\.(\d{1,2}))?$/);
+  if (!match) return null;
+  const cents = Number(match[1]) * 100 + Number((match[2] || '').padEnd(2, '0'));
+  return Number.isSafeInteger(cents) ? cents : null;
+};
 const buildTicketNumber = (idPedido) => `VTA-${String(idPedido).padStart(5, '0')}`;
 const PUBLIC_ORDER_EMAIL_FROM_KEY = 'PEDIDOS';
 
@@ -395,20 +386,20 @@ const mapBranch = (row) => {
   };
 };
 
-const assertBranchAcceptsPublicOrders = async (idSucursal) => {
-  const branchRow = await fetchPublicBranchAvailabilityByIdQuery(idSucursal);
+const assertBranchAcceptsPublicOrders = async (idSucursal, client) => {
+  const branchRow = await fetchPublicBranchAvailabilityByIdQuery(idSucursal, client);
   if (!branchRow) {
-    throw buildHttpError(404, 'La sucursal seleccionada no existe.');
+    throw buildPublicOrderReviewError('CATALOG_CHANGED', 'La sucursal seleccionada no existe.');
   }
 
   const branch = mapBranch(branchRow);
   if (!branch.isActive) {
-    throw buildHttpError(409, 'La sucursal seleccionada no esta disponible para pedidos.');
+    throw buildPublicOrderReviewError('CATALOG_CHANGED', 'La sucursal seleccionada no esta disponible para pedidos.');
   }
 
   if (!branch.isOpen) {
     const detail = branch.closedReason ? ` ${branch.closedReason}.` : '';
-    throw buildHttpError(409, `La sucursal esta cerrada en este momento.${detail}`);
+    throw buildPublicOrderReviewError('CATALOG_CHANGED', `La sucursal esta cerrada en este momento.${detail}`);
   }
 
   return branch;
@@ -420,24 +411,6 @@ const normalizeExtraOption = (option) => ({
   nombre: String(option?.nombre || 'Extra').trim(),
   precio_adicional: roundMoney(option?.precio_adicional || 0)
 });
-
-const getFallbackCatalogItemExtraOptions = ({ nombre, descripcion, categoriaNombre, tipoItem }) => {
-  if (String(tipoItem || '') !== PUBLIC_ITEM_TYPES.RECETA) {
-    return [];
-  }
-
-  const safeName = String(nombre || '').trim();
-  const safeDescription = String(descripcion || '').trim();
-  const safeCategory = String(categoriaNombre || '').trim();
-
-  return PUBLIC_EXTRA_OPTIONS
-    .filter((option) => (
-      hasAnyKeyword(safeName, option.keywords) ||
-      hasAnyKeyword(safeDescription, option.keywords) ||
-      hasAnyKeyword(safeCategory, option.keywords)
-    ))
-    .map(normalizeExtraOption);
-};
 
 const buildCatalogExtrasByRecipe = async (catalogRows = [], idSucursal = null, db = pool) => {
   const recipeIds = toUniquePositiveIntArray(
@@ -670,13 +643,7 @@ const mapCatalogItem = ({
     Number(itemSauceConfig.salsas_requeridas_base || 0),
     Number(fallbackRequiredSauces || 0)
   );
-  const dbExtras = extrasByRecipe.get(Number(row?.id_receta || 0)) || [];
-  const extrasOpciones = dbExtras.length > 0 ? dbExtras : getFallbackCatalogItemExtraOptions({
-    nombre: row?.nombre_item,
-    descripcion: row?.descripcion_item,
-    categoriaNombre: row?.categoria_nombre,
-    tipoItem: row?.tipo_item
-  });
+  const extrasOpciones = extrasByRecipe.get(Number(row?.id_receta || 0)) || [];
 
   const finalAvailability = !price.hasValidPrice
     ? buildAvailabilityPayload({ available: false, reasonCode: 'SIN_PRECIO' })
@@ -762,11 +729,11 @@ const resolveExtraOptionByRequestedId = (extraOptions = [], requestedId = '') =>
   const directMatch = extraOptions.find((option) => String(option?.id_extra || '').trim() === safeRequestedId);
   if (directMatch) return directMatch;
 
-  const fallbackOption = PUBLIC_EXTRA_OPTIONS.find((option) => String(option?.id_extra || '').trim() === safeRequestedId);
-  if (!fallbackOption?.codigo) return null;
+  const legacyCode = LEGACY_EXTRA_CODES.get(safeRequestedId);
+  if (!legacyCode) return null;
 
   return extraOptions.find(
-    (option) => normalizeTextKey(option?.codigo || '') === normalizeTextKey(fallbackOption.codigo)
+    (option) => normalizeTextKey(option?.codigo || '') === normalizeTextKey(legacyCode)
   ) || null;
 };
 
@@ -896,6 +863,7 @@ const buildLineStructuredConfig = ({
       id_extra: String(entry?.id_extra || ''),
       codigo: String(entry?.codigo || entry?.id_extra || ''),
       nombre: String(entry?.nombre || 'Extra'),
+      cantidad: Number(line.cantidad),
       precio_adicional: roundMoney(entry?.precio_adicional || 0)
     }))
     .filter((entry) => entry.id_extra)
@@ -1097,7 +1065,7 @@ const assertIdempotencyPayloadCompatibility = ({ existingOrder, requestSignature
 const materializePublicOrderSnapshot = async ({ idSucursal, requestedItems = [], db = pool }) => {
   const activeMenu = await fetchActiveMenuByBranchQuery(idSucursal, db);
   if (!activeMenu) {
-    throw buildHttpError(409, 'La sucursal no tiene menu vigente activo para registrar pedidos.');
+    throw buildPublicOrderReviewError('CATALOG_CHANGED', 'La sucursal no tiene menu vigente activo para registrar pedidos.');
   }
 
   const rows = await fetchCatalogRowsByMenuQuery(Number(activeMenu.id_menu), Number(idSucursal), db);
@@ -1116,7 +1084,7 @@ const materializePublicOrderSnapshot = async ({ idSucursal, requestedItems = [],
 
   const recipeAvailabilityMap = toAvailabilityMap(recipeAvailabilityRows, 'id_receta');
 
-  const catalogItems = rows.map((row) =>
+  const catalogItems = rows.filter(isRowVisibleInPublicMenu).map((row) =>
     mapCatalogItem({
       row,
       recipeAvailabilityMap,
@@ -1126,26 +1094,37 @@ const materializePublicOrderSnapshot = async ({ idSucursal, requestedItems = [],
   );
 
   const catalogByDetail = new Map(catalogItems.map((item) => [Number(item.id_detalle_menu), item]));
+  const normalizedLines = [];
+  let totalCents = 0;
 
-  const normalizedLines = requestedItems.map((line) => {
+  for (const line of requestedItems) {
     const catalog = catalogByDetail.get(Number(line.id_detalle_menu));
     if (!catalog) {
-      throw buildHttpError(400, `El item ${line.id_detalle_menu} no pertenece al menu vigente de la sucursal.`);
+      throw buildPublicOrderReviewError('CATALOG_CHANGED', 'Un producto del carrito ya no pertenece al menú vigente de la sucursal.');
     }
 
     if (!catalog?.disponibilidad?.available) {
-      throw buildHttpError(409, `El item ${catalog.nombre} no esta disponible actualmente.`);
+      throw buildPublicOrderReviewError('STOCK_UNAVAILABLE', `El item ${catalog.nombre} no esta disponible actualmente.`);
     }
 
     const configuration = validateAndResolveLineConfiguration({ catalog, line });
     const precioBase = toNumberOrNull(catalog?.precio?.final);
     if (precioBase === null || precioBase <= 0) {
-      throw buildHttpError(400, `El item ${catalog.nombre} no tiene precio valido para registrar pedido.`);
+      throw buildPublicOrderReviewError('CATALOG_CHANGED', `El item ${catalog.nombre} no tiene precio valido para registrar pedido.`);
     }
 
     const cantidad = toPositiveInt(line.cantidad);
-    const precioUnitario = roundMoney(Number(precioBase || 0) + Number(configuration.extra_unit_amount || 0));
-    const subtotal = roundMoney(precioUnitario * cantidad);
+    const precioUnitario = roundMoney(precioBase + configuration.extra_unit_amount);
+    const unitCents = toOrderCents(precioUnitario);
+    if (unitCents === null) {
+      throw buildPublicOrderReviewError('CATALOG_CHANGED', 'Un producto del carrito tiene un precio fuera de rango.');
+    }
+    const lineCents = unitCents * cantidad;
+    const subtotal = lineCents / 100;
+    totalCents += lineCents;
+    if (!Number.isSafeInteger(totalCents) || toOrderCents(subtotal) !== lineCents) {
+      throw buildPublicOrderReviewError('CATALOG_CHANGED', 'El importe del carrito supera el rango permitido.');
+    }
     const observacion = buildLineObservation({
       extras: configuration.extras,
       salsasPorUnidad: configuration.salsas_por_unidad,
@@ -1159,14 +1138,14 @@ const materializePublicOrderSnapshot = async ({ idSucursal, requestedItems = [],
       subtotal
     });
 
-    return {
+    normalizedLines.push({
       id_detalle_menu: Number(catalog.id_detalle_menu),
       tipo_item: String(catalog.tipo_item || 'PRODUCTO'),
       id_producto: catalog.id_producto ? Number(catalog.id_producto) : null,
       id_receta: catalog.id_receta ? Number(catalog.id_receta) : null,
       nombre: catalog.nombre,
       cantidad,
-      precio_unitario: roundMoney(precioUnitario),
+      precio_unitario: precioUnitario,
       subtotal,
       observacion,
       configuracion_menu: configuracionMenu,
@@ -1174,14 +1153,14 @@ const materializePublicOrderSnapshot = async ({ idSucursal, requestedItems = [],
       salsas_por_unidad: configuration.salsas_por_unidad,
       salsas_requeridas: configuration.salsas_requeridas,
       nota: normalizeCompactText(line?.nota, MAX_PUBLIC_ITEM_NOTE_LENGTH)
-    };
-  });
+    });
+  }
 
-  return {
-    activeMenu,
-    normalizedLines,
-    total: roundMoney(normalizedLines.reduce((sum, line) => sum + line.subtotal, 0))
-  };
+  const total = totalCents / 100;
+  if (toOrderCents(total) !== totalCents) {
+    throw buildPublicOrderReviewError('CATALOG_CHANGED', 'El importe del carrito supera el rango permitido.');
+  }
+  return { activeMenu, normalizedLines, total, totalCents };
 };
 
 const buildPublicOrderDescription = ({
@@ -1369,7 +1348,7 @@ const validateAndResolveLineConfiguration = ({ catalog, line }) => {
       extraOptionById.get(normalizeTextKey(idExtra)) ||
       resolveExtraOptionByRequestedId(extraOptions, idExtra);
     if (!option) {
-      throw buildHttpError(400, `El item ${catalog.nombre} no permite el extra solicitado (${idExtra}).`);
+      throw buildPublicOrderReviewError('CATALOG_CHANGED', `El item ${catalog.nombre} no permite el extra solicitado.`);
     }
     return {
       id_extra: String(option.id_extra),
@@ -1378,6 +1357,10 @@ const validateAndResolveLineConfiguration = ({ catalog, line }) => {
       precio_adicional: roundMoney(option.precio_adicional || 0)
     };
   });
+
+  if (new Set(resolvedExtras.map(({ id_extra }) => id_extra)).size !== resolvedExtras.length) {
+    throw buildPublicOrderReviewError('CATALOG_CHANGED', 'Hay extras duplicados en una línea del pedido.');
+  }
 
   const extraUnitAmount = roundMoney(
     resolvedExtras.reduce((sum, entry) => sum + Number(entry.precio_adicional || 0), 0)
@@ -1392,15 +1375,15 @@ const validateAndResolveLineConfiguration = ({ catalog, line }) => {
   for (const selected of selectedSauces) {
     const sauceId = Number(selected.id_salsa);
     if (!allowedSauceMap.has(sauceId)) {
-      throw buildHttpError(
-        400,
+      throw buildPublicOrderReviewError(
+        'CATALOG_CHANGED',
         `El item ${catalog.nombre} no permite la salsa ${selected.id_salsa} para esta configuracion.`
       );
     }
 
     if (!allowedSauceMap.get(sauceId)) {
-      throw buildHttpError(
-        409,
+      throw buildPublicOrderReviewError(
+        'STOCK_UNAVAILABLE',
         `La salsa ${selected.id_salsa} no esta disponible actualmente para ${catalog.nombre}.`
       );
     }
@@ -1417,15 +1400,15 @@ const validateAndResolveLineConfiguration = ({ catalog, line }) => {
   const requiresSelection = catalog?.salsas_requiere_seleccion === true || requiredSauces > 0;
 
   if (requiresSelection && requiredSauces > 0 && allowedSauces.length === 0) {
-    throw buildHttpError(
-      409,
+    throw buildPublicOrderReviewError(
+      'STOCK_UNAVAILABLE',
       `El item ${catalog.nombre} requiere salsas, pero no tiene salsas disponibles.`
     );
   }
 
   if (requiresSelection && requiredSauces > 0 && selectedSauceCount !== requiredSauces) {
-    throw buildHttpError(
-      400,
+    throw buildPublicOrderReviewError(
+      'CATALOG_CHANGED',
       `El item ${catalog.nombre} requiere ${requiredSauces} salsa(s) para la cantidad seleccionada.`
     );
   }
@@ -1524,11 +1507,12 @@ const buildPublicCatalog = async ({ idSucursal, tipoPedido = null }) => {
   }
 };
 
-export const getPublicCatalogService = ({ idSucursal, tipoPedido = null }) =>
-  fetchCoalescedPublicCatalog(
-    { idSucursal, tipoPedido },
-    () => buildPublicCatalog({ idSucursal, tipoPedido })
-  );
+export const getPublicCatalogService = ({ idSucursal, tipoPedido = null, forConfirmation = false }) => {
+  const context = { idSucursal, tipoPedido };
+  return forConfirmation
+    ? buildPublicCatalog(context)
+    : fetchCoalescedPublicCatalog(context, () => buildPublicCatalog(context));
+};
 
 // Servicio: detalle de un item puntual del menu vigente por sucursal.
 export const getPublicCatalogItemDetailService = async ({ idSucursal, idDetalleMenu }) => {
@@ -1654,6 +1638,7 @@ export const createPublicOrderService = async ({
   tipoPedido,
   origen = 'public-menu',
   idempotencyKey = '',
+  confirmedTotal,
   business = {},
   items = [],
   auth = {}
@@ -1712,8 +1697,9 @@ export const createPublicOrderService = async ({
   if (requestedItems.length === 0) {
     throw buildHttpError(400, 'No hay items validos para registrar el pedido.');
   }
-
-  await assertBranchAcceptsPublicOrders(idSucursal);
+  if (requestedItems.some(({ cantidad }) => !Number.isSafeInteger(cantidad) || cantidad > 2147483647)) {
+    throw buildHttpError(400, 'La cantidad solicitada supera el límite de una línea del pedido.');
+  }
 
   const requestSignature = buildIdempotencyPayloadSignature({
     idSucursal,
@@ -1771,6 +1757,10 @@ export const createPublicOrderService = async ({
   const descripcionEnvio = SERVICE_TYPE_BY_ORDER_TYPE[tipoPedido] || 'LOCAL';
   const tipoEntrega = DELIVERY_TYPE_BY_ORDER_TYPE[tipoPedido] || 'LOCAL';
   const client = await pool.connect();
+  let committed = false;
+  let canRejectAttempt = false;
+  let orderResult;
+  let sucursalName;
   try {
     await beginPublicOrderAttemptTransaction(client, attemptScope);
     await assertPublicOrderAttemptOpen(client, attemptScope);
@@ -1787,6 +1777,7 @@ export const createPublicOrderService = async ({
     });
     if (existingInWriteTx?.id_pedido) {
       await client.query('COMMIT');
+      committed = true;
       return buildPublicOrderResult({
         idPedido: Number(existingInWriteTx.id_pedido),
         idSucursal,
@@ -1804,24 +1795,30 @@ export const createPublicOrderService = async ({
       });
     }
 
-    // Validacion final transaccional: el pedido se calcula con el estado actual de BD
-    // en la misma transaccion que inserta cabecera y detalle.
-    const {
-      activeMenu,
-      normalizedLines,
-      total
-    } = await materializePublicOrderSnapshot({
-      idSucursal,
-      requestedItems,
-      db: client
-    });
+    if (await hasPossiblePublicOrderMatchQuery(client, attemptScope)) {
+      throw buildHttpError(409, 'Existe un pedido con esa llave que requiere verificación.');
+    }
+
+    await client.query('SAVEPOINT public_menu_create');
+    canRejectAttempt = true;
+    await assertBranchAcceptsPublicOrders(idSucursal, client);
+    const confirmedCents = toOrderCents(confirmedTotal);
+    if (confirmedCents === null) {
+      throw buildPublicOrderReviewError('TOTAL_REQUIRED', 'Confirma un total válido para registrar el pedido.');
+    }
+    const snapshot = await materializePublicOrderSnapshot({ idSucursal, requestedItems, db: client });
+    if (snapshot.totalCents !== confirmedCents) {
+      throw buildPublicOrderReviewError(
+        'TOTAL_CHANGED',
+        'El total del pedido cambió. Revisa los precios y confirma nuevamente.'
+      );
+    }
+    await validatePublicOrderInventory({ client, idSucursal, lines: snapshot.normalizedLines });
+    const { activeMenu, normalizedLines, total } = snapshot;
 
     const idEstadoPedido = await resolvePendingStateId(client);
     if (!idEstadoPedido) {
-      throw buildHttpError(
-        409,
-        'Configuracion incompleta: no existe estado inicial PENDIENTE/POR PAGAR para pedidos.'
-      );
+      throw buildPublicOrderReviewError('CHECKOUT_UNAVAILABLE', 'La sucursal no puede registrar pedidos en este momento.');
     }
 
     const validacionPagoVenceAt = new Date(Date.now() + ORDER_PAYMENT_VALIDATION_WINDOW_MINUTES * 60 * 1000);
@@ -1877,12 +1874,6 @@ export const createPublicOrderService = async ({
       });
     }
 
-    await attachSalsaInventorySnapshotsToPublicLines({
-      client,
-      lines: normalizedLines,
-      idSucursal
-    });
-
     for (const line of normalizedLines) {
       await insertPublicPedidoDetalleQuery(client, {
         sub_total_pedido: line.subtotal,
@@ -1897,8 +1888,9 @@ export const createPublicOrderService = async ({
     }
 
     await client.query('COMMIT');
+    committed = true;
 
-    const orderResult = buildPublicOrderResult({
+    orderResult = buildPublicOrderResult({
       idPedido,
       idSucursal,
       idCliente,
@@ -1914,17 +1906,26 @@ export const createPublicOrderService = async ({
       replayed: false
     });
 
-    await sendPublicOrderConfirmationEmail({
-      order: orderResult,
-      sucursalName: activeMenu?.nombre_sucursal,
-      idUsuario
-    });
-
-    return orderResult;
+    sucursalName = activeMenu.nombre_sucursal;
   } catch (error) {
-    await client.query('ROLLBACK');
+    if (!committed && canRejectAttempt && isPublicOrderReviewError(error)) {
+      // El bloqueo de la llave antecede al savepoint y se conserva durante el cierre.
+      try {
+        await client.query('ROLLBACK TO SAVEPOINT public_menu_create');
+        await insertClosedPublicOrderAttemptQuery(client, attemptScope);
+        await client.query('COMMIT');
+      } catch (closeError) {
+        await client.query('ROLLBACK');
+        throw closeError;
+      }
+    } else if (!committed) {
+      await client.query('ROLLBACK');
+    }
     throw error;
   } finally {
     client.release();
   }
+
+  await sendPublicOrderConfirmationEmail({ order: orderResult, sucursalName, idUsuario });
+  return orderResult;
 };

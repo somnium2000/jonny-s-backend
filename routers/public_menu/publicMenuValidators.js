@@ -242,7 +242,8 @@ export const validateCatalogQuery = (req, res, next) => {
   req.publicMenu = {
     ...(req.publicMenu || {}),
     idSucursal,
-    tipoPedido
+    tipoPedido,
+    forConfirmation: req.query.confirmacion === '1'
   };
 
   return next();
@@ -370,6 +371,7 @@ export const validateCreateOrderBody = (req, res, next) => {
     tipoPedido,
     origen,
     idempotencyKey,
+    confirmedTotal: body.total,
     business: businessContextResult?.data || {
       contacto: { nombre: '', telefono: '', correo: '' },
       entrega: { direccion: '', referencia: '' },

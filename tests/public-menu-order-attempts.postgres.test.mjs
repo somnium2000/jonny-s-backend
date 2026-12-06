@@ -103,6 +103,9 @@ test('Cierre de intentos contra PostgreSQL local aislado', { skip: !port || !pas
   };
   mock.module('../config/db-connection.js', { defaultExport: { query, connect } });
   mock.module('../utils/emailService.js', { namedExports: { enviarCorreo: async () => {} } });
+  mock.module('../routers/public_menu/publicMenuInventory.js', {
+    namedExports: { validatePublicOrderInventory: async () => {} }
+  });
   mock.module('../routers/ventas/services/salsasInventoryService.js', {
     namedExports: {
       attachSalsaInventorySnapshotsToPublicLines: async () => {},
@@ -121,7 +124,7 @@ test('Cierre de intentos contra PostgreSQL local aislado', { skip: !port || !pas
       fetchActiveMenuByBranchQuery: async () => ({ id_menu: 1, nombre_sucursal: 'Sucursal sintética' }),
       fetchCatalogRowsByMenuQuery: async () => [{
         id_detalle_menu: 7, tipo_item: 'PRODUCTO', id_item_base: 1, id_producto: 1,
-        nombre_item: 'Papas', precio_base: 25, estado_item_base: true, cantidad_actual: 10, stock_minimo: 0
+        nombre_item: 'Papas', precio_base: 25, visible: true, estado_item_base: true, cantidad_actual: 10, stock_minimo: 0
       }],
       resolvePublicOrderCatalogContextQuery: async () => ({
         id_canal_pedido: 1, id_modalidad_entrega: 1, id_estado_pago_pedido: 1
@@ -135,6 +138,7 @@ test('Cierre de intentos contra PostgreSQL local aislado', { skip: !port || !pas
     closePublicOrderAttemptService({ idSucursal, idempotencyKey: key, auth: account });
   const create = (key, idSucursal = 1, account = auth) => createPublicOrderService({
     idSucursal, idempotencyKey: key, auth: account, tipoPedido: 'pickup',
+    confirmedTotal: 50,
     items: [{ id_detalle_menu: 7, cantidad: 2 }],
     business: {
       contacto: { nombre: 'Cliente sintético', telefono: '12345678', correo: 'cliente@prueba.invalid' },
