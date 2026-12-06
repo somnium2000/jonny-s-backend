@@ -9119,6 +9119,11 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
   const idempotencyKey = idempotencyValidation.value;
   const idempotencyRequestHash = buildIdempotencyRequestHash({ id_pedido: idPedido, body: req.body });
   const idCuentaDivisionRequested = parseOptionalPositiveInt(req.body?.id_cuenta_division);
+  // Los clientes anteriores omiten este campo. Los que muestran el importe
+  // confirmado quedan protegidos ante cambios de saldo o de división.
+  const montoConfirmado = req.body?.monto_confirmado === undefined
+    ? undefined
+    : (typeof req.body.monto_confirmado === 'number' ? parseNonNegativeNumber(req.body.monto_confirmado) : null);
   const cuentaDivididaSolicitada = hasCuentaDivididaPayload(req.body);
   const cobrarDivisionOrdenRequested = parsePositiveInt(req.body?.cobrar_division_orden);
   logVentasPerfRoute('POST /ventas/pedidos/:id/registrar-pago', {
@@ -9155,6 +9160,9 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
   if (cuentaDivididaSolicitada && !cobrarDivisionOrdenRequested) {
     ventasPerf.log({ ...ventasPerfContext, status: 400, error_code: 'COBRAR_DIVISION_ORDEN_INVALIDO' });
     return res.status(400).json({ error: true, message: 'cobrar_division_orden debe ser un entero mayor a 0.' });
+  }
+  if (montoConfirmado !== undefined && !(montoConfirmado > 0)) {
+    return res.status(400).json({ error: true, code: 'VENTAS_MONTO_CONFIRMADO_INVALIDO', message: 'El importe confirmado no es válido.' });
   }
 
   const poolWaitStart = ventasPerf.now();
@@ -9865,6 +9873,14 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
     if (montoCobro <= 0 || roundMoney(pedido.total) <= 0) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: true, code: 'PEDIDO_TOTAL_INVALIDO', message: 'El total pendiente del pedido no es valido.' });
+    }
+    if (montoConfirmado !== undefined && roundMoney(montoConfirmado) !== montoCobro) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: true,
+        code: 'VENTAS_MONTO_CONFIRMADO_CAMBIO',
+        message: 'El importe a cobrar cambió. Actualiza el pedido y confirma el nuevo importe.'
+      });
     }
 
     const montoRecibidoInput = req.body?.monto_recibido ?? req.body?.efectivo_entregado;

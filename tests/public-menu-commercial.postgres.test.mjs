@@ -128,8 +128,12 @@ const salesSchema = `
   CREATE TABLE ventas_idempotency_keys (idempotency_key text PRIMARY KEY,operation text,request_hash text,id_usuario int,id_sucursal int,
     id_sesion_caja bigint,id_pedido int,id_factura int,status text,http_status int,response_body jsonb,error_code text,updated_at timestamp);
   CREATE TABLE ventas_cuenta_divisiones (id_cuenta_division serial PRIMARY KEY,id_pedido int,orden int,estado text,
+    etiqueta text,subtotal_base numeric,subtotal_extras numeric,descuento_total numeric,isv_total numeric,
     total numeric,monto_pagado numeric,monto_pendiente numeric,id_factura int,fecha_actualizacion timestamp);
-  CREATE TABLE ventas_cuenta_division_items (id_cuenta_division_item serial PRIMARY KEY,id_cuenta_division int,id_detalle_pedido int);
+  CREATE TABLE ventas_cuenta_division_items (id_cuenta_division_item serial PRIMARY KEY,id_cuenta_division int,
+    id_detalle_factura int,id_detalle_pedido int,tipo_item text,id_producto int,id_receta int,nombre_item_snapshot text,
+    cantidad numeric,precio_unitario numeric,subtotal_base numeric,subtotal_extras numeric,descuento_total numeric,
+    isv_total numeric,total_linea numeric,extras_snapshot jsonb,complementos_snapshot jsonb,origen_snapshot jsonb);
   CREATE TABLE facturas (id_factura serial PRIMARY KEY,id_caja bigint,id_pedido int,id_sucursal int,id_usuario int,id_cliente int,
     codigo_venta text,fecha_operacion date,efectivo_entregado numeric,cambio numeric,fecha_hora_facturacion timestamp,
     isv_15 numeric,isv_18 numeric,id_sesion_caja bigint,id_config_facturacion int,id_rango_cai int,numero_factura_fiscal text,facturacion_snapshot jsonb);
@@ -867,6 +871,23 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
         await sessionPool.end();
       }
     }
+  });
+
+  await t.test('el importe confirmado incorrecto revierte también las divisiones recién propuestas', async () => {
+    const key = 'pm-g-importe-dividido';
+    const id = await postProducts(key, { items: [product(1), { id_detalle_menu: 8, cantidad: 1 }] });
+    const items = (await productDetails(id)).map((id_detalle_pedido) => ({ id_detalle_pedido }));
+    const initial = await stock();
+    const rejected = await payAtRegister(id, key + '-caja', {
+      id_metodo_pago: 1, monto_recibido: 50, monto_confirmado: 25, cobrar_division_orden: 1,
+      cuenta_dividida: [{ etiqueta: 'Persona 1', orden: 1, items }]
+    });
+    assert.equal(rejected.status, 409, JSON.stringify(rejected.body));
+    assert.equal(rejected.body.code, 'VENTAS_MONTO_CONFIRMADO_CAMBIO');
+    assert.equal((await query('SELECT 1 FROM ventas_cuenta_divisiones WHERE id_pedido=$1', [id])).rowCount, 0);
+    assert.deepEqual(await registeredSale(id), []);
+    assert.deepEqual(await productMovements(id), []);
+    assert.equal(await stock(), initial);
   });
 
   for (const [mode, options, payment] of [
