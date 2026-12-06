@@ -6,8 +6,7 @@ import { describe, it } from 'node:test';
 // era stock negativo. validarYDescontarInventarioCajaPedido llamaba a
 // validarYDescontarPedido sin allowNegativeStock, por lo que el default false
 // bloqueaba la operacion. Este archivo verifica, sobre el codigo fuente real,
-// que el fix quedo centralizado en el wrapper y que las 5 llamadas (venta
-// pagada RPC v1/v2/legacy, pedido pendiente RPC v1/legacy) capturan y
+// que el fix quedo centralizado en el wrapper y que sus llamadas financieras
 // propagan la advertencia sin perder el bloqueo de configuraciones invalidas.
 
 const getVentasSource = async () => readFile(new URL('../../ventas.js', import.meta.url), 'utf8');
@@ -25,7 +24,7 @@ describe('Hotfix: stock negativo permitido como advertencia, no como 409', () =>
     const source = await getVentasSource();
     assert.match(
       source,
-      /import \{ SHORTAGE_MOVEMENT_REF \} from '\.\.\/services\/inventarioMovimientoService\.js';/,
+      /import \{[^}]*\bSHORTAGE_MOVEMENT_REF\b[^}]*\} from '\.\.\/services\/inventarioMovimientoService\.js';/,
       'Debe reutilizar la constante exportada, no redeclararla.'
     );
     assert.doesNotMatch(
@@ -54,11 +53,11 @@ describe('Hotfix: stock negativo permitido como advertencia, no como 409', () =>
     );
   });
 
-  it('las 5 llamadas a validarYDescontarInventarioCajaPedido capturan el resultado (no lo descartan)', async () => {
+  it('las seis llamadas a validarYDescontarInventarioCajaPedido capturan el resultado', async () => {
     const source = await getVentasSource();
-    const discarded = (source.match(/(?<!const inventoryOutcome = )await validarYDescontarInventarioCajaPedido\(\{/g) || []);
-    const captured = (source.match(/const inventoryOutcome = await validarYDescontarInventarioCajaPedido\(\{/g) || []);
-    assert.equal(captured.length, 5, 'Deben existir exactamente 5 sitios que capturan inventoryOutcome (venta v1/v2/legacy, pedido pendiente v1/legacy).');
+    const discarded = (source.match(/(?<!inventoryOutcome = )await validarYDescontarInventarioCajaPedido\(\{/g) || []);
+    const captured = (source.match(/\binventoryOutcome = await validarYDescontarInventarioCajaPedido\(\{/g) || []);
+    assert.equal(captured.length, 6, 'Deben capturar el resultado las ventas, los pedidos pendientes y el cobro final MENU sin Cocina.');
     assert.equal(discarded.length, 0, 'Ningun sitio debe descartar el resultado; todos necesitan la advertencia para la respuesta.');
   });
 
@@ -67,15 +66,18 @@ describe('Hotfix: stock negativo permitido como advertencia, no como 409', () =>
     const responseVars = [
       'reconciledRpcResponseBody',
       'responseBody',
+      'paymentResponseBody',
       'rpcV2ResponseBody',
       'rpcV1ResponseBody',
       'createVentaResponse'
     ];
     for (const varName of responseVars) {
-      const declRe = new RegExp(`const ${varName} = \\{[\\s\\S]{0,600}?\\.\\.\\.\\(inventoryOutcome\\?\\.warning \\? \\{ warning: inventoryOutcome\\.warning \\} : \\{\\}\\)[\\s\\S]{0,20}?\\};`);
-      assert.match(source, declRe, `${varName} debe incluir la advertencia de inventario cuando exista.`);
-
-      const declIndex = source.search(declRe);
+      const decl = new RegExp(`const ${varName} = \\{[\\s\\S]*?\\n\\s*\\};`);
+      const response = source.match(decl);
+      assert.ok(response, `Debe existir la respuesta ${varName}.`);
+      assert.match(response[0], /\.\.\.\(inventoryOutcome\?\.warning \? \{ warning: inventoryOutcome\.warning \} : \{\}\)/,
+        `${varName} debe incluir la advertencia de inventario cuando exista.`);
+      const declIndex = response.index;
       const saveIndex = source.indexOf('await saveVentasIdempotencySuccess({', declIndex);
       const saveExternalIndex = source.indexOf('await saveExternalIdempotencySuccessIfNeeded({', declIndex);
       const nextSaveIndex = [saveIndex, saveExternalIndex].filter((i) => i !== -1).sort((a, b) => a - b)[0];

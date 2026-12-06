@@ -13,7 +13,7 @@ const inventoryOptionsBody = (source) => {
 };
 
 describe('fronteras reales que habilitan deficit sin aceptar configuracion incompleta', () => {
-  it('Ventas fija explicitamente la politica correcta para sus cinco flujos financieros', async () => {
+  it('Ventas fija explicitamente la politica correcta para sus seis flujos financieros', async () => {
     const source = await readSource('../../routers/ventas.js');
     const wrapperStart = source.indexOf('const validarYDescontarInventarioCajaPedido = async ({');
     const wrapperEnd = source.indexOf('\n};', wrapperStart);
@@ -21,7 +21,7 @@ describe('fronteras reales que habilitan deficit sin aceptar configuracion incom
 
     assert.match(wrapper, /allowNegativeStock:\s*true/);
     assert.match(wrapper, /allowIncompleteConfiguration:\s*false/);
-    assert.equal((source.match(/validarYDescontarInventarioCajaPedido\(\{/g) || []).length, 5);
+    assert.equal((source.match(/validarYDescontarInventarioCajaPedido\(\{/g) || []).length, 6);
   });
 
   it('Cocina permite deficit de producto, receta, extra y salsa pero bloquea estructura invalida', async () => {

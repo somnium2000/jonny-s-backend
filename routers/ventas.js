@@ -167,7 +167,10 @@ import {
   summarizeActiveDivisions
 } from './ventas/services/cuentaDivididaSplitService.js';
 import { validarYDescontarPedido } from '../services/inventarioPedidoService.js';
-import { SHORTAGE_MOVEMENT_REF } from '../services/inventarioMovimientoService.js';
+import { buildLineMovementRows, MOVEMENT_REF, SHORTAGE_MOVEMENT_REF } from '../services/inventarioMovimientoService.js';
+import { validarStockConBloqueo } from '../services/inventarioStockValidator.js';
+import { resolvePedidoConsumo } from '../services/pedidoConsumoResolver.js';
+import { normalizePedidoPayload } from '../services/pedidoPayloadValidator.js';
 import { buildPedidoConsumoPayload } from './cocina.js';
 import {
   coercePositiveIntArray,
@@ -10005,6 +10008,7 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
     let montoPagadoRespuesta = montoCobro;
     let montoPendienteRespuesta = 0;
     let pedidoPagadoCompleto = true;
+    let inventoryOutcome;
     if (cuentaDivisionPago) {
       await client.query(
         `
@@ -10092,6 +10096,82 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
     }
 
     if (pedidoPagadoCompleto) {
+      if (normalizePedidoCatalogCode(pedido.origen_pedido) === 'MENU') {
+        const routing = await readPedidoOperationalRouting({ client, idPedido });
+        if (!routing.items_preparables.length) {
+          if (routing.requiere_revision) {
+            throw {
+              httpStatus: 409,
+              code: 'VENTAS_PEDIDO_RUTEO_INVALIDO',
+              publicMessage: 'Revisa el detalle del pedido antes de completar el cobro.'
+            };
+          }
+          // El pedido sigue bloqueado por pedido_locked durante el descuento y el cobro.
+          inventoryOutcome = await validarYDescontarInventarioCajaPedido({
+            client,
+            idPedido,
+            idSucursal: idSucursalPedido,
+            idUsuario: userId,
+            perf: ventasPerf
+          });
+          if (inventoryOutcome.code === 'PEDIDO_YA_DESCONTADO') {
+            const { payload } = await buildPedidoConsumoPayload(client, idPedido, idSucursalPedido);
+            const { value: { items } } = normalizePedidoPayload(payload);
+            const { consumo, faltantes, insumoWarehouseById } = await resolvePedidoConsumo({ client, items });
+            const stock = await validarStockConBloqueo({
+              client,
+              idSucursal: idSucursalPedido,
+              productoQtyMap: consumo.productoQtyMap,
+              insumoQtyMap: consumo.insumoQtyMap,
+              expectedInsumoWarehouseById: insumoWarehouseById
+            });
+            const hasInventoryConfigurationError = faltantes.length > 0
+              || stock.faltantes.some(({ motivo }) => motivo !== 'STOCK_INSUFICIENTE');
+            const expected = hasInventoryConfigurationError ? [] : buildLineMovementRows({
+              movementRows: consumo.movimientoRows,
+              ...stock.lockedRows,
+              idPedido,
+              actorUserId: userId
+            });
+            const { rows: [coverage] } = await client.query(
+              `WITH expected AS (
+                 SELECT id_detalle_pedido, id_producto, id_insumo, id_almacen,
+                        origen_consumo, ROUND(cantidad, 6) AS cantidad
+                 FROM jsonb_to_recordset($3::jsonb) AS e(
+                   id_detalle_pedido int, id_producto int, id_insumo int, id_almacen int,
+                   origen_consumo text, cantidad numeric
+                 )
+               ), previous_exits AS (
+                 SELECT id_movimiento, id_detalle_pedido, id_producto, id_insumo, id_almacen,
+                        origen_consumo, cantidad, id_pedido_trazabilidad
+                 FROM public.movimientos_inventario
+                 WHERE id_ref = $1 AND ref_origen = ANY($2::text[]) AND tipo = 'SALIDA'
+               ), recorded AS (
+                 SELECT id_detalle_pedido, id_producto, id_insumo, id_almacen, origen_consumo, cantidad
+                 FROM previous_exits s
+                 WHERE s.id_pedido_trazabilidad = $1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM public.movimientos_inventario r
+                     WHERE r.id_movimiento_origen = s.id_movimiento
+                       AND r.ref_origen = 'REVERSION_VENTA_INVENTARIO' AND r.tipo = 'ENTRADA'
+                   )
+               )
+               SELECT (SELECT COUNT(*) FROM recorded) = (SELECT COUNT(*) FROM previous_exits)
+                      AND NOT EXISTS (SELECT * FROM expected EXCEPT ALL SELECT * FROM recorded)
+                      AND NOT EXISTS (SELECT * FROM recorded EXCEPT ALL SELECT * FROM expected)
+                      AS complete`,
+              [idPedido, [MOVEMENT_REF, SHORTAGE_MOVEMENT_REF], JSON.stringify(expected)]
+            );
+            if (!expected.length || !coverage?.complete) {
+              throw {
+                httpStatus: 409,
+                code: 'VENTAS_INVENTARIO_PEDIDO_INCOMPLETO',
+                publicMessage: 'Los movimientos de inventario del pedido requieren revisión antes de completar el cobro.'
+              };
+            }
+          }
+        }
+      }
       await updatePedidoLegacyPagoConfirmado({ client, idPedido, userId });
       // Reserva durable de fidelizacion DENTRO de esta transaccion (aislada en
       // su propio SAVEPOINT: nunca lanza ni aborta el pago). Solo cuando el
@@ -10113,7 +10193,8 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
       cambio,
       id_sesion_caja: Number(sessionActiva.data.id_sesion_caja),
       metodo_pago: String(metodoPago.codigo || metodoPago.nombre || '').toUpperCase(),
-      fidelizacion: null
+      fidelizacion: null,
+      ...(inventoryOutcome?.warning ? { warning: inventoryOutcome.warning } : {})
     };
     await saveVentasIdempotencySuccess({
       client,
