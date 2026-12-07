@@ -19,12 +19,16 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
+      - run: npm ci --prefix print-agent --ignore-scripts
       - run: npm run check:syntax
       - run: npm test
+        env:
+          SUPABASE_URL: http://127.0.0.1:1
+          SUPABASE_SERVICE_KEY: ci-inert-test-key
       - run: docker build -t jonnys-backend-ci .
       - name: Validate invalid runtime fails
         run: |

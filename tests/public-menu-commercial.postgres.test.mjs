@@ -65,7 +65,7 @@ const schema = `
   CREATE TABLE pedidos (id_pedido serial PRIMARY KEY,fecha_hora_pedido timestamp,validacion_pago_vence_at timestamp,
     cancelado_por_timeout_at timestamp,visible_en_cocina_at timestamp,descripcion_pedido text,descripcion_envio text,sub_total numeric,isv numeric,total numeric,
     id_estado_pedido int,id_sucursal int,id_cliente int,id_usuario int,origen_pedido text,estado_pago text,tipo_entrega text,
-    canal text,pago_confirmado_at timestamp);
+    canal text,pago_confirmado_at timestamp,id_cuenta_abierta bigint);
   CREATE TABLE pedidos_contacto (id_pedido int REFERENCES pedidos,nombre_contacto text,telefono_contacto text,telefono_normalizado text,correo text);
   CREATE TABLE pedidos_contexto (id_pedido int REFERENCES pedidos,id_canal_pedido int,id_modalidad_entrega int,observacion_contexto text);
   CREATE TABLE pedidos_pago_control (id_pedido_pago_control serial PRIMARY KEY,id_pedido int REFERENCES pedidos,
@@ -871,6 +871,25 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
         await sessionPool.end();
       }
     }
+  });
+
+  await t.test('un pedido ligado a cuenta abierta conserva el cobro consolidado incluso si su plazo venció', async () => {
+    const key = 'pm-h-cuenta-abierta-plazo';
+    const id = await postProducts(key);
+    await query(`UPDATE pedidos SET id_cuenta_abierta = 99, validacion_pago_vence_at =
+      (NOW() AT TIME ZONE 'America/Tegucigalpa') - interval '1 minute' WHERE id_pedido=$1`, [id]);
+
+    const confirmed = await confirmPayment(id);
+    assert.equal(confirmed.status, 409, JSON.stringify(confirmed.body));
+    assert.equal(confirmed.body.code, 'CUENTA_COBRO_CONSOLIDADO_REQUERIDO');
+    const paid = await payAtRegister(id, key + '-caja', { id_metodo_pago: 1, monto_recibido: 50 });
+    assert.equal(paid.status, 409, JSON.stringify(paid.body));
+    assert.equal(paid.body.code, 'CUENTA_COBRO_CONSOLIDADO_REQUERIDO');
+    assert.deepEqual(await registeredSale(id), []);
+    assert.deepEqual(await productMovements(id), []);
+    const { rows: [order] } = await query(`SELECT estado_pago, cancelado_por_timeout_at, id_cuenta_abierta::int AS cuenta
+      FROM pedidos WHERE id_pedido = $1`, [id]);
+    assert.deepEqual(order, { estado_pago: 'PENDIENTE_VALIDACION', cancelado_por_timeout_at: null, cuenta: 99 });
   });
 
   await t.test('Caja envía una receta MENU recién pagada a Cocina y el replay no descuenta', async () => {

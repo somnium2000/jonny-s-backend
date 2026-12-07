@@ -60,6 +60,34 @@ export const resolvePedidoReversionContext = async ({ client, idPedido, forUpdat
   };
 };
 
+export const resolveFacturaPedidoContexts = async ({ client, factura, lines, forUpdate = true }) => {
+  const accountId = Number(factura?.id_cuenta_abierta || 0);
+  const origins = [...new Set((Array.isArray(lines) ? lines : [])
+    .map((line) => Number(line.id_pedido_origen || 0)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (!accountId) {
+    const context = await resolvePedidoReversionContext({ client, idPedido: factura?.id_pedido, forUpdate });
+    return new Map(context ? [[Number(context.id_pedido), context]] : []);
+  }
+  if (!origins.length || (lines || []).some((line) => !origins.includes(Number(line.id_pedido_origen)))) {
+    throw createReversionEligibilityError(409, 'VENTAS_REVERSION_CUENTA_ORIGEN_INCOMPLETO',
+      'El origen de una linea de la cuenta no esta completo.');
+  }
+  const rows = await client.query(
+    `SELECT id_pedido,id_cuenta_abierta,id_sucursal FROM public.pedidos
+      WHERE id_pedido=ANY($1::int[]) ORDER BY id_pedido ${forUpdate ? 'FOR UPDATE' : ''}`, [origins]
+  );
+  if (rows.rowCount !== origins.length || rows.rows.some((row) =>
+    Number(row.id_cuenta_abierta) !== accountId || Number(row.id_sucursal) !== Number(factura.id_sucursal))) {
+    throw createReversionEligibilityError(409, 'VENTAS_REVERSION_CUENTA_ORIGEN_INVALIDO',
+      'Una linea no pertenece a la cuenta y sucursal facturadas.');
+  }
+  const contexts = new Map();
+  for (const idPedido of origins.sort((a,b)=>a-b)) {
+    contexts.set(idPedido, await resolvePedidoReversionContext({ client,idPedido,forUpdate }));
+  }
+  return contexts;
+};
+
 // Alias conservado para no romper importadores existentes. Ya no rechaza por
 // estado de Cocina; devuelve el contexto bloqueado del pedido.
 export const assertPedidoEligibleForReversion = resolvePedidoReversionContext;

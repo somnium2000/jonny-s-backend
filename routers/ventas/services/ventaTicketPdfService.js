@@ -335,13 +335,15 @@ const buildMetaBlock = (venta, widthMm, { legacy = false } = {}) => {
       : customerNameRow(venta.cliente_nombre, widthMm)
   ];
 
+  if (venta.id_cuenta_abierta) rows.push(metaRow('Cuenta',
+    venta.cuenta_referencia || `#${venta.id_cuenta_abierta}`, widthMm));
   if (venta.cliente_rtn) rows.push(metaRow('RTN cliente', venta.cliente_rtn, widthMm));
   if (venta.metodo_pago) rows.push(metaRow('Pago', venta.metodo_pago, widthMm));
 
   return [divider(widthMm), ...rows];
 };
 
-const buildItemRows = (items = [], widthMm) => {
+const buildItemRows = (items = [], widthMm, { showOrigin = false } = {}) => {
   const rows = [[
     text('Cant', { bold: true }),
     text('Detalle', { bold: true }),
@@ -355,7 +357,7 @@ const buildItemRows = (items = [], widthMm) => {
     const salsas = isStandaloneExtra ? [] : normalizeSalsas(item);
     rows.push([
       text(item.cantidad || 1),
-      text(item.nombre_item || item.nombre_producto || 'Item'),
+      text(`${showOrigin && item.id_pedido ? `P${item.id_pedido} · ` : ''}${item.nombre_item || item.nombre_producto || 'Item'}`),
       text(formatMoney(item.total_linea || item.sub_total), { alignment: 'right' })
     ]);
 
@@ -415,7 +417,7 @@ const buildItemsBlock = (venta, widthMm) => {
     {
       table: {
         widths: [widthMm === 58 ? 16 : 18, '*', widthMm === 58 ? 30 : 36],
-        body: buildItemRows(items, widthMm)
+        body: buildItemRows(items, widthMm, { showOrigin: Boolean(venta.id_cuenta_abierta) })
       },
       layout: 'lightHorizontalLines'
     }

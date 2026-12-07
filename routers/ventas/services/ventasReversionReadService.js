@@ -17,7 +17,7 @@ import {
   computeFacturaTotal,
   computeAccumulatedResult
 } from './ventasReversionCalculationService.js';
-import { resolvePedidoReversionContext } from './ventasReversionEligibilityService.js';
+import { resolvePedidoReversionContext, resolveFacturaPedidoContexts } from './ventasReversionEligibilityService.js';
 import { resolveReversionInventoryPolicies } from './ventasReversionInventoryPolicyService.js';
 
 const roundToTwo = (value) => Number(Number(value || 0).toFixed(2));
@@ -31,7 +31,8 @@ const loadFacturaForRead = async (client, facturaId) => {
         f.id_sucursal,
         f.id_caja,
         f.id_sesion_caja,
-        f.id_pedido
+        f.id_pedido,
+        f.id_cuenta_abierta
       FROM public.facturas f
       WHERE f.id_factura = $1
       LIMIT 1
@@ -127,6 +128,7 @@ const loadItemsInfo = async (client, idFactura) => {
     `
       SELECT
         df.id_detalle_factura,
+        df.id_pedido AS id_pedido_origen,
         COALESCE(df.cantidad, 0)::int AS cantidad_original,
         COALESCE(df.total_detalle, 0)::numeric(12,2) AS total_original,
         COALESCE(
@@ -159,6 +161,7 @@ const loadItemsInfo = async (client, idFactura) => {
 
   return result.rows.map((row) => ({
     id_detalle_factura: Number(row.id_detalle_factura),
+    id_pedido_origen: parsePositiveInt(row.id_pedido_origen),
     nombre: row.nombre,
     cantidad_original: Number(row.cantidad_original),
     cantidad_reversada: Number(row.cantidad_reversada),
@@ -187,6 +190,9 @@ export const getVentaReversionContext = async ({ idFactura, idUsuario }) => {
     assertSucursalAllowedForReversion(scope, idSucursal, 'consultar');
 
     const items = await loadItemsInfo(client, facturaId);
+    const accountContexts = factura.id_cuenta_abierta
+      ? await resolveFacturaPedidoContexts({ client,factura,lines:items,forUpdate:false })
+      : null;
     const totalOriginal = roundToTwo(items.reduce((sum, item) => sum + item.total_original, 0));
     const totalReversado = roundToTwo(items.reduce((sum, item) => sum + item.total_reversado, 0));
     const totalRestante = Math.max(0, roundToTwo(totalOriginal - totalReversado));
@@ -215,6 +221,8 @@ export const getVentaReversionContext = async ({ idFactura, idUsuario }) => {
       motivo_bloqueo: bloqueoActivo.motivo_bloqueo,
       sesion_original: sesionInfo.sesion,
       pedido: pedidoInfo.pedido,
+      id_cuenta_abierta: parsePositiveInt(factura.id_cuenta_abierta),
+      pedidos_origen: accountContexts ? [...accountContexts.keys()] : null,
       factura: {
         id_factura: facturaId,
         total_original: totalOriginal,
@@ -257,10 +265,16 @@ export const previewVentaReversion = async ({ idFactura, idUsuario, body }) => {
 
       const facturaLines = await resolveFacturaLinesForUpdate(client, facturaId);
       const reversedQtyMapBefore = await resolveAlreadyReversedQty(client, facturaId);
-      const pedidoInfo = await resolvePedidoInfo(client, parsePositiveInt(factura.id_pedido));
+      const pedidoContextsById = await resolveFacturaPedidoContexts({
+        client,factura,lines:facturaLines,forUpdate:false
+      });
+      const pedidoInfo = factura.id_cuenta_abierta
+        ? {pedido:null}
+        : await resolvePedidoInfo(client, parsePositiveInt(factura.id_pedido));
       const reversionLines = await resolveReversionInventoryPolicies({
         client,
         pedidoContext: pedidoInfo.pedido,
+        pedidoContextsById: factura.id_cuenta_abierta ? pedidoContextsById : null,
         lines: resolveReversionLines({
           tipoReversion,
           requestedLines,
@@ -291,6 +305,7 @@ export const previewVentaReversion = async ({ idFactura, idUsuario, body }) => {
         factura_totalmente_reversada: accumulated.factura_totalmente_reversada,
         lineas: reversionLines.map((line) => ({
           id_detalle_factura: line.id_detalle_factura,
+          id_pedido_origen: line.id_pedido_origen,
           nombre: line.nombre,
           tipo_item: line.tipo_item,
           tipo_politica_inventario: line.tipo_politica_inventario,

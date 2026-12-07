@@ -1,6 +1,7 @@
 import express from 'express';
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
+import { registerCuentasAbiertasRoutes } from './ventas/handlers/cuentasAbiertasHandlers.js';
 import pool from '../config/db-connection.js';
 import { checkPermission, requestHasAnyPermission, requestHasAnyRole } from '../middleware/checkPermission.js';
 import { resolveRequestUserSucursalScope } from '../utils/sucursalScope.js';
@@ -664,7 +665,7 @@ const getVentaEstadoFilter = (value) => {
   if (!key) return null;
 
   if (key === 'VENTA_DIRECTA') {
-    return { fragment: 'p.id_pedido IS NULL' };
+    return { fragment: 'p.id_pedido IS NULL AND f.id_cuenta_abierta IS NULL' };
   }
 
   if (key === 'EN_COCINA') {
@@ -2027,6 +2028,7 @@ const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [], idPe
     (await resolveEstadoPedidoIdByCode(client, 'CANCELADO')) || idEstadoPendiente;
 
   const hasCanceladoPorTimeoutAt = await hasPedidosColumn(client, 'cancelado_por_timeout_at');
+  const hasCuentaAbierta = await hasPedidosColumn(client, 'id_cuenta_abierta');
 
   const params = [
     idEstadoPendiente,
@@ -2064,6 +2066,7 @@ const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [], idPe
         AND p.validacion_pago_vence_at IS NOT NULL
         AND p.validacion_pago_vence_at <= ${publicOrderLocalNow}
         AND ${uncollectedPublicOrder}
+        ${hasCuentaAbierta ? 'AND p.id_cuenta_abierta IS NULL' : ''}
         ${sucursalClause}
         ${pedidoClause}
       RETURNING p.id_pedido
@@ -4270,7 +4273,7 @@ const buildPedidoFacturaSnapshot = (row, quantity, tipoItem, precioUnitario, sub
     id_descuento_catalogo_global: row.id_descuento_catalogo_global || null,
     observacion: row.observacion || null,
     extras: Array.isArray(row.extras_detalle) ? row.extras_detalle : [],
-    origen: 'PEDIDO_PENDIENTE'
+    origen: row.origen_factura || 'PEDIDO_PENDIENTE'
   };
   const componentSnapshot = buildComplementSnapshotFromMenuConfig(row.configuracion_menu);
   if (componentSnapshot && !snapshot.componentes && !snapshot.complementos) {
@@ -4285,12 +4288,14 @@ const prepareDetalleFacturaDesdePedido = (row, idPedido) => {
   const tipoItem = normalizeTipoItem(idReceta ? 'RECETA' : idProducto ? 'PRODUCTO' : 'ITEM');
   const subTotal = roundMoney(row.sub_total_pedido);
   const totalDetalle = roundMoney(row.total_pedido ?? row.sub_total_pedido);
-  const precioBase = roundMoney(row.precio_unitario || (subTotal > 0 ? subTotal : totalDetalle));
+  const precioHistorico = row.precio_unitario === null || row.precio_unitario === undefined
+    ? null : roundMoney(row.precio_unitario);
+  const precioBase = precioHistorico ?? roundMoney(subTotal > 0 ? subTotal : totalDetalle);
   const cantidadPersistida = Number(row.cantidad ?? 0);
   const cantidad = Number.isFinite(cantidadPersistida) && cantidadPersistida > 0
     ? cantidadPersistida
     : inferKitchenItemQuantity(subTotal, precioBase);
-  const precioUnitario = precioBase > 0 ? precioBase : roundMoney(subTotal / Math.max(cantidad, 1));
+  const precioUnitario = precioHistorico ?? (precioBase > 0 ? precioBase : roundMoney(subTotal / Math.max(cantidad, 1)));
   const idDetallePedido = parseOptionalPositiveInt(row.id_detalle_pedido);
   const snapshot = buildPedidoFacturaSnapshot(row, cantidad, tipoItem, precioUnitario, subTotal, totalDetalle);
 
@@ -5674,7 +5679,7 @@ router.get('/ventas', checkPermission(['VENTAS_VER']), async (req, res) => {
             f.id_factura::text ILIKE $IDX
             OR COALESCE(f.id_pedido::text, '') ILIKE $IDX
             OR COALESCE(f.codigo_venta, '') ILIKE $IDX
-            OR COALESCE(ep.descripcion, '${VENTA_DIRECTA_LABEL}') ILIKE $IDX
+            OR COALESCE(ep.descripcion, CASE WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA' ELSE '${VENTA_DIRECTA_LABEL}' END) ILIKE $IDX
             OR COALESCE(s.nombre_sucursal, '') ILIKE $IDX
             OR COALESCE(u.nombre_usuario, '') ILIKE $IDX
             OR COALESCE(NULLIF(trim(concat_ws(' ', per.nombre, per.apellido)), ''), emp.nombre_empresa, 'Consumidor final') ILIKE $IDX
@@ -5749,6 +5754,7 @@ router.get('/ventas', checkPermission(['VENTAS_VER']), async (req, res) => {
     const baseJoinClause = `
       FROM facturas f
       LEFT JOIN pedidos p ON p.id_pedido = f.id_pedido
+      LEFT JOIN public.cuentas_abiertas ca ON ca.id_cuenta_abierta = f.id_cuenta_abierta
       LEFT JOIN estados_pedido ep ON ep.id_estado_pedido = p.id_estado_pedido
       LEFT JOIN sucursales s ON s.id_sucursal = COALESCE(p.id_sucursal, f.id_sucursal)
       LEFT JOIN direcciones ds ON ds.id_direccion = s.id_direccion
@@ -5816,6 +5822,8 @@ router.get('/ventas', checkPermission(['VENTAS_VER']), async (req, res) => {
         f.codigo_venta,
         f.fecha_operacion,
         f.id_pedido,
+        f.id_cuenta_abierta,
+        ca.referencia AS cuenta_referencia,
         p.descripcion_pedido,
         p.descripcion_envio,
         COALESCE(p.fecha_hora_pedido, f.fecha_hora_facturacion) AS fecha_hora_pedido,
@@ -5828,6 +5836,7 @@ router.get('/ventas', checkPermission(['VENTAS_VER']), async (req, res) => {
         ) AS total,
         p.id_estado_pedido,
         CASE
+          WHEN f.id_cuenta_abierta IS NOT NULL THEN 'CUENTA_CERRADA'
           WHEN p.id_pedido IS NULL THEN '${VENTA_DIRECTA_LABEL}'
           ELSE ep.descripcion
         END AS estado_pedido,
@@ -6618,6 +6627,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
     const hasKdsExpectedMinutes = await hasPedidosColumn(client, 'kds_expected_minutes');
     const hasKdsExpectedRule = await hasPedidosColumn(client, 'kds_expected_rule');
     const hasVisibleEnCocinaAt = await hasPedidosColumn(client, 'visible_en_cocina_at');
+    const hasCuentaAbierta = await hasPedidosColumn(client, 'id_cuenta_abierta');
     const hasPedidosContacto = await hasTable(client, 'pedidos_contacto');
     const hasPedidosContactoCorreo = hasPedidosContacto && await hasColumn(client, 'pedidos_contacto', 'correo');
 
@@ -6756,6 +6766,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
       `
         SELECT
           p.id_pedido,
+          ${hasCuentaAbierta ? 'p.id_cuenta_abierta' : 'NULL::bigint AS id_cuenta_abierta'},
           p.descripcion_pedido,
           p.descripcion_envio,
           p.fecha_hora_pedido,
@@ -6775,14 +6786,12 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
           COALESCE(ppc.monto_total, p.total, 0)::numeric(14,2) AS monto_total,
           COALESCE(ppc.monto_pagado, 0)::numeric(14,2) AS monto_pagado,
           COALESCE(ppc.monto_pendiente, 0)::numeric(14,2) AS monto_pendiente,
-          -- HOTFIX (saldo dividido oculto): igual que en
-          -- GET /ventas/pedidos-pendientes, puede_cobrar depende
-          -- unicamente del saldo real (estado_pago + monto_pendiente),
-          -- nunca de si ya existe id_factura ni de si ya existe una
-          -- division PENDIENTE persistida.
+          -- El saldo de cuenta dividida sigue cobrable, pero un pedido
+          -- vinculado a cuenta abierta solo se cobra al cerrar la cuenta.
           (
             UPPER(TRIM(COALESCE(ppc.estado_pago_codigo, ''))) = '${PEDIDO_PENDIENTE_ESTADO_PAGO}'
             AND COALESCE(ppc.monto_pendiente, 0) > 0
+            ${hasCuentaAbierta ? 'AND p.id_cuenta_abierta IS NULL' : ''}
           ) AS puede_cobrar,
           ${validacionSelect},
           ${pagoConfirmadoAtSelect},
@@ -7030,6 +7039,7 @@ router.post('/ventas/pedidos-menu/:id/confirmar-pago', checkPermission(['VENTAS_
     const hasPagoConfirmadoAt = await hasPedidosColumn(client, 'pago_confirmado_at');
     const hasValidacionVence = await hasPedidosColumn(client, 'validacion_pago_vence_at');
     const hasIdUsuarioPagoConfirmado = await hasPedidosColumn(client, 'id_usuario_pago_confirmado');
+    const hasCuentaAbierta = await hasPedidosColumn(client, 'id_cuenta_abierta');
 
     if (!hasEstadoPago) {
       await client.query('ROLLBACK');
@@ -7051,6 +7061,7 @@ router.post('/ventas/pedidos-menu/:id/confirmar-pago', checkPermission(['VENTAS_
     const pedidoResult = await client.query(
       `
         SELECT p.id_pedido, p.id_estado_pedido, p.id_sucursal, p.estado_pago,
+               ${hasCuentaAbierta ? 'p.id_cuenta_abierta' : 'NULL::bigint AS id_cuenta_abierta'},
                (${vencimientoSelect}) AS validacion_vencida
         FROM pedidos p
         WHERE p.id_pedido = $1
@@ -7065,6 +7076,10 @@ router.post('/ventas/pedidos-menu/:id/confirmar-pago', checkPermission(['VENTAS_
     }
 
     const pedido = pedidoResult.rows[0];
+    if (pedido.id_cuenta_abierta) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: true, code: 'CUENTA_COBRO_CONSOLIDADO_REQUERIDO', message: 'Cobra este pedido desde su cuenta abierta.' });
+    }
     const routing = await readPedidoOperationalRouting({ client, idPedido });
     const pedidoSucursalId = Number(pedido.id_sucursal || 0);
     if (
@@ -7210,7 +7225,8 @@ router.put('/ventas/pedidos-menu/:id/estado', checkPermission([
 
     const pedidoResult = await client.query(
       `
-        SELECT id_pedido, id_estado_pedido, id_sucursal, estado_pago, validacion_pago_vence_at, ${kdsStartedAtSelect}, ${kdsExpectedMinutesSelect}
+        SELECT id_pedido, id_estado_pedido, id_sucursal, estado_pago, id_cuenta_abierta,
+               validacion_pago_vence_at, ${kdsStartedAtSelect}, ${kdsExpectedMinutesSelect}
         FROM pedidos
         WHERE id_pedido = $1
         FOR UPDATE
@@ -7235,6 +7251,14 @@ router.put('/ventas/pedidos-menu/:id/estado', checkPermission([
     let targetCode = requestedTargetCode || null;
     if (!targetCode && requestedLegacyStateId) {
       targetCode = estadoCodeById.get(Number(requestedLegacyStateId)) || null;
+    }
+    if (pedido.id_cuenta_abierta && ['CANCELADO', 'ANULADO'].includes(targetCode)) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: true,
+        code: 'CUENTA_CANCELACION_REQUIERE_REVERSION',
+        message: 'El consumo confirmado de una cuenta solo se cancela mediante reversion consolidada.'
+      });
     }
 
     const routing = await readPedidoOperationalRouting({ client, idPedido });
@@ -7833,6 +7857,21 @@ router.get('/ventas/pedidos/:id/inventario-alertas', checkPermission(['VENTAS_VE
   }
 });
 
+registerCuentasAbiertasRoutes(router, () => ({
+  pool, checkPermission, resolveRequestUserSucursalScope, requestHasAnyPermission,
+  parseOptionalPositiveInt, validatePedidoPendienteIdempotencyKeyHeader,
+  buildPedidoPendientePayload, createPedidoPendienteLegacyInTransaction,
+  hasColumn,
+  attachSalsaInventorySnapshotsToLines,
+  createVentasPerfTracker, resolveCajaSession, lockCajaFinancialSession,
+  validateCajaSessionOpenForFinancialWrite, resolveMetodoPagoRegistroPedido,
+  generarCodigoDocumento, obtenerConfigFacturacionParaVenta, aplicarSnapshotEnFactura,
+  fetchDetallePedidoExtras, insertDetalleFacturasDesdePedidoBatch,
+  insertDetalleFacturaExtrasBatch,
+  updatePedidoLegacyPagoConfirmado, reservePaidInvoiceAccumulation,
+  notifyPaidInvoice, normalizePedidoText, normalizePedidoTextNoSlice, parseBooleanish
+}));
+
 router.get('/ventas/:id/ticket.pdf', checkPermission(['VENTAS_IMPRIMIR', 'VENTAS_CREAR']), getVentaTicketPdfByIdHandler);
 router.get('/ventas/:id/ticket', checkPermission(['VENTAS_IMPRIMIR', 'VENTAS_CREAR']), getVentaTicketByIdHandler);
 router.get('/ventas/:id/comanda', checkPermission(['VENTAS_IMPRIMIR', 'VENTAS_CREAR']), getVentaKitchenComandaByIdHandler);
@@ -7908,7 +7947,8 @@ async function listarPedidosPendientesPago(req, res) {
     // exista todavia una fila en ventas_cuenta_divisiones.
     const filters = [
       'UPPER(TRIM(ppc.estado_pago_codigo)) = $1',
-      'COALESCE(ppc.monto_pendiente, 0) > 0'
+      'COALESCE(ppc.monto_pendiente, 0) > 0',
+      'p.id_cuenta_abierta IS NULL'
     ];
     const params = [PEDIDO_PENDIENTE_ESTADO_PAGO];
     // HOTFIX (ronda 2, correccion #7): COMPLETADO y NO_ENTREGADO son
@@ -8312,6 +8352,340 @@ async function listarPedidosPendientesPago(req, res) {
     client.release();
   }
 }
+const createPedidoPendienteLegacyInTransaction = async ({ client, pedidoPendiente, userId, ventasPerf, cuentaDivisionPlan = null, captureHistoricalSnapshot = false }) => {
+    const descuentosStart = ventasPerf.now();
+    for (const line of pedidoPendiente.pedido_lines) {
+      let idDescuento = null;
+      if (line.descuento > 0) {
+        const descuentoResult = await client.query(
+          `
+            INSERT INTO descuentos (monto_descuento, id_descuento_catalogo)
+            VALUES ($1, $2)
+            RETURNING id_descuento
+          `,
+          [line.descuento, line.id_descuento_catalogo]
+        );
+        idDescuento = descuentoResult.rows[0].id_descuento;
+      }
+      line.id_descuento = idDescuento;
+    }
+    ventasPerf.add('detalle_pedido_descuentos_ms', descuentosStart);
+
+    const pedidoStart = ventasPerf.now();
+    const pedidoResult = await client.query(
+      `
+        INSERT INTO pedidos (
+          descripcion_pedido,
+          descripcion_envio,
+          fecha_hora_pedido,
+          sub_total,
+          isv,
+          total,
+          id_estado_pedido,
+          id_sucursal,
+          id_cliente,
+          id_usuario,
+          origen_pedido,
+          canal,
+          estado_pago,
+          tipo_entrega,
+          visible_en_cocina_at
+        )
+        VALUES ($1, $2, (NOW() AT TIME ZONE 'America/Tegucigalpa'), $3, $4, $5, $6, $7, $8, $9, 'CAJA', $10, $11, $12, NULL)
+        RETURNING id_pedido
+      `,
+      [
+        pedidoPendiente.descripcion_pedido,
+        pedidoPendiente.descripcion_envio,
+        pedidoPendiente.subtotal,
+        pedidoPendiente.isv,
+        pedidoPendiente.total,
+        pedidoPendiente.id_estado_pedido,
+        pedidoPendiente.id_sucursal,
+        pedidoPendiente.id_cliente,
+        pedidoPendiente.id_usuario,
+        pedidoPendiente.canal,
+        PEDIDO_PENDIENTE_ESTADO_PAGO,
+        pedidoPendiente.modalidad
+      ]
+    );
+
+    const idPedido = Number(pedidoResult.rows?.[0]?.id_pedido || 0);
+    if (!idPedido) {
+      throw {
+        httpStatus: 500,
+        code: 'PEDIDO_PENDIENTE_ID_NO_GENERADO',
+        publicMessage: 'No se pudo crear el pedido pendiente.'
+      };
+    }
+    ventasPerf.add('pedido_ms', pedidoStart);
+    const hasDetallePedidoConfiguracionMenu = await hasColumn(client, 'detalle_pedido', 'configuracion_menu');
+    const detalleStart = ventasPerf.now();
+    const pedidoLineRefs = [];
+    const detallePedidoRows = pedidoPendiente.pedido_lines.map((line) => {
+      const menuConfig = buildComplementLineConfig(line);
+      return {
+        line,
+        configuracionMenu: captureHistoricalSnapshot ? {
+          ...(menuConfig || {}),
+          cuenta_snapshot: {
+            nombre_item: String(line.nombre_item || 'Item de pedido').trim(),
+            precio_unitario: roundMoney(line.precio_unitario),
+            subtotal_extras: roundMoney(line.subtotal_extras),
+            descuento_linea: roundMoney(line.descuento_linea),
+            descuento_global: roundMoney(line.descuento_global),
+            id_descuento_catalogo_linea: line.id_descuento_catalogo_linea_aplicado || null,
+            id_descuento_catalogo_global: line.id_descuento_catalogo_global || null
+          }
+        } : menuConfig
+      };
+    });
+
+    if (detallePedidoRows.length > 0) {
+      const detallePedidoParams = [];
+      let detallePedidoValues;
+      let detallePedidoResult;
+
+      if (hasDetallePedidoConfiguracionMenu) {
+        detallePedidoValues = detallePedidoRows.map((_, index) => {
+          const base = index * 9;
+          return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, true, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}::jsonb)`;
+        }).join(', ');
+        for (const { line, configuracionMenu } of detallePedidoRows) {
+          detallePedidoParams.push(
+            line.sub_total,
+            line.total_linea,
+            line.id_producto,
+            idPedido,
+            line.id_descuento,
+            line.id_receta,
+            line.cantidad,
+            line.observacion,
+            configuracionMenu ? JSON.stringify(configuracionMenu) : null
+          );
+        }
+        detallePedidoResult = await client.query(
+          `
+            INSERT INTO detalle_pedido (
+              sub_total_pedido,
+              total_pedido,
+              id_producto,
+              id_pedido,
+              id_descuento,
+              estado,
+              id_receta,
+              cantidad,
+              observacion,
+              configuracion_menu
+            )
+            VALUES ${detallePedidoValues}
+            RETURNING id_detalle_pedido
+          `,
+          detallePedidoParams
+        );
+      } else {
+        detallePedidoValues = detallePedidoRows.map((_, index) => {
+          const base = index * 8;
+          return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, true, $${base + 6}, $${base + 7}, $${base + 8})`;
+        }).join(', ');
+        for (const { line } of detallePedidoRows) {
+          detallePedidoParams.push(
+            line.sub_total,
+            line.total_linea,
+            line.id_producto,
+            idPedido,
+            line.id_descuento,
+            line.id_receta,
+            line.cantidad,
+            line.observacion
+          );
+        }
+        detallePedidoResult = await client.query(
+          `
+            INSERT INTO detalle_pedido (
+              sub_total_pedido,
+              total_pedido,
+              id_producto,
+              id_pedido,
+              id_descuento,
+              estado,
+              id_receta,
+              cantidad,
+              observacion
+            )
+            VALUES ${detallePedidoValues}
+            RETURNING id_detalle_pedido
+          `,
+          detallePedidoParams
+        );
+      }
+
+      detallePedidoRows.forEach((_, index) => {
+        const idDetallePedido = Number(detallePedidoResult.rows?.[index]?.id_detalle_pedido || 0);
+        pedidoLineRefs.push({ id_detalle_pedido: idDetallePedido });
+      });
+
+      await insertDetallePedidoExtrasBatch({
+        client,
+        lineRefs: pedidoLineRefs.map((ref, index) => ({
+          ...ref,
+          extras_detalle: detallePedidoRows[index]?.line?.extras_detalle || []
+        }))
+      });
+    }
+    ventasPerf.add('detalle_pedido_ms', detalleStart);
+
+    let cuentaDivididaResponse = null;
+    if (cuentaDivisionPlan) {
+      await persistCuentaDividida({
+        client,
+        plan: cuentaDivisionPlan,
+        idPedido,
+        lineRefs: pedidoLineRefs,
+        estadoInicial: 'PENDIENTE'
+      });
+      cuentaDivididaResponse = await fetchCuentaDividida(client, { idPedido });
+    }
+
+    const contextoPedidoStart = ventasPerf.now();
+    await client.query(
+      `
+        INSERT INTO public.pedidos_contexto (
+          id_pedido,
+          id_canal_pedido,
+          id_modalidad_entrega,
+          id_usuario_toma,
+          id_sesion_caja_origen,
+          observacion_contexto
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `,
+      [
+        idPedido,
+        pedidoPendiente.id_canal_pedido,
+        pedidoPendiente.id_modalidad_entrega,
+        pedidoPendiente.id_usuario,
+        pedidoPendiente.id_sesion_caja,
+        pedidoPendiente.observacion_contexto
+      ]
+    );
+    ventasPerf.add('pedido_pendiente_contexto_ms', contextoPedidoStart);
+
+    const contactoSnapshot = await resolvePedidoContactoSnapshotForInsert(client, pedidoPendiente.contacto);
+    const contactoStart = ventasPerf.now();
+    await client.query(
+      `
+        INSERT INTO public.pedidos_contacto (
+          id_pedido,
+          nombre_contacto,
+          telefono_contacto,
+          telefono_normalizado,
+          dni,
+          rtn,
+          correo
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `,
+      [
+        idPedido,
+        contactoSnapshot.nombre_contacto,
+        contactoSnapshot.telefono_contacto,
+        contactoSnapshot.telefono_normalizado,
+        contactoSnapshot.dni,
+        contactoSnapshot.rtn,
+        contactoSnapshot.correo
+      ]
+    );
+    ventasPerf.add('pedido_pendiente_contacto_ms', contactoStart);
+
+    const pagoControlStart = ventasPerf.now();
+    await client.query(
+      `
+        INSERT INTO public.pedidos_pago_control (
+          id_pedido,
+          id_estado_pago_pedido,
+          id_motivo_pago_pendiente,
+          monto_total,
+          monto_pagado,
+          monto_pendiente,
+          fecha_pago_confirmado,
+          id_usuario_confirma_pago,
+          id_sesion_caja_pago,
+          id_factura,
+          observacion_pago
+        )
+        VALUES ($1, $2, $3, $4, 0, $4, NULL, NULL, NULL, NULL, $5)
+      `,
+      [
+        idPedido,
+        pedidoPendiente.id_estado_pago_pedido,
+        pedidoPendiente.id_motivo_pago_pendiente,
+        pedidoPendiente.total,
+        pedidoPendiente.observacion_pago
+      ]
+    );
+    ventasPerf.add('pedido_pendiente_pago_control_ms', pagoControlStart);
+
+    if (pedidoPendiente.modalidad === 'DELIVERY') {
+      const deliverySnapshot = await resolvePedidoDeliverySnapshotForInsert(client, pedidoPendiente.delivery);
+      await client.query(
+        `
+          INSERT INTO public.pedidos_delivery (
+            id_pedido,
+            id_estado_delivery,
+            costo_envio,
+            nombre_receptor,
+            telefono_receptor,
+            direccion_entrega,
+            referencia_entrega,
+            observacion_delivery
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `,
+        [
+          idPedido,
+          pedidoPendiente.id_estado_delivery,
+          deliverySnapshot.costo_envio,
+          deliverySnapshot.nombre_receptor,
+          deliverySnapshot.telefono_receptor,
+          deliverySnapshot.direccion_entrega,
+          deliverySnapshot.referencia_entrega,
+          deliverySnapshot.observacion_delivery
+        ]
+      );
+    }
+
+    const inventoryOutcome = await validarYDescontarInventarioCajaPedido({
+      client,
+      idPedido,
+      idSucursal: pedidoPendiente.id_sucursal,
+      idUsuario: userId,
+      perf: ventasPerf
+    });
+
+    const baseResponseBody = {
+      message: 'Pedido pendiente creado correctamente.',
+      id_pedido: idPedido,
+      estado_pago: PEDIDO_PENDIENTE_ESTADO_PAGO,
+      estado_pedido: 'PENDIENTE',
+      origen_pedido: 'CAJA',
+      canal: pedidoPendiente.canal,
+      modalidad: pedidoPendiente.modalidad,
+      total: pedidoPendiente.total,
+      monto_pendiente: pedidoPendiente.total,
+      cuenta_dividida: cuentaDivididaResponse
+    };
+    await applyPedidoInitialOperationalRouting({ client, idPedido });
+    const responseBody = {
+      ...(await reconcileVentaResponseWithPersistedPedidoState({
+        client,
+        response: baseResponseBody
+      })),
+      ...(inventoryOutcome?.warning ? { warning: inventoryOutcome.warning } : {})
+    };
+    return { idPedido, responseBody };
+};
+
 router.post('/ventas/pedidos-pendientes', checkPermission(['VENTAS_CREAR']), async (req, res) => {
   const ventasPerf = createVentasPerfTracker();
   const pedidoPendienteRouteStart = ventasPerf.now();
@@ -8638,322 +9012,9 @@ router.post('/ventas/pedidos-pendientes', checkPermission(['VENTAS_CREAR']), asy
       pedidoLines: pedidoPendiente.pedido_lines
     });
 
-    const descuentosStart = ventasPerf.now();
-    for (const line of pedidoPendiente.pedido_lines) {
-      let idDescuento = null;
-      if (line.descuento > 0) {
-        const descuentoResult = await client.query(
-          `
-            INSERT INTO descuentos (monto_descuento, id_descuento_catalogo)
-            VALUES ($1, $2)
-            RETURNING id_descuento
-          `,
-          [line.descuento, line.id_descuento_catalogo]
-        );
-        idDescuento = descuentoResult.rows[0].id_descuento;
-      }
-      line.id_descuento = idDescuento;
-    }
-    ventasPerf.add('detalle_pedido_descuentos_ms', descuentosStart);
-
-    const pedidoStart = ventasPerf.now();
-    const pedidoResult = await client.query(
-      `
-        INSERT INTO pedidos (
-          descripcion_pedido,
-          descripcion_envio,
-          fecha_hora_pedido,
-          sub_total,
-          isv,
-          total,
-          id_estado_pedido,
-          id_sucursal,
-          id_cliente,
-          id_usuario,
-          origen_pedido,
-          canal,
-          estado_pago,
-          tipo_entrega,
-          visible_en_cocina_at
-        )
-        VALUES ($1, $2, (NOW() AT TIME ZONE 'America/Tegucigalpa'), $3, $4, $5, $6, $7, $8, $9, 'CAJA', $10, $11, $12, NULL)
-        RETURNING id_pedido
-      `,
-      [
-        pedidoPendiente.descripcion_pedido,
-        pedidoPendiente.descripcion_envio,
-        pedidoPendiente.subtotal,
-        pedidoPendiente.isv,
-        pedidoPendiente.total,
-        pedidoPendiente.id_estado_pedido,
-        pedidoPendiente.id_sucursal,
-        pedidoPendiente.id_cliente,
-        pedidoPendiente.id_usuario,
-        pedidoPendiente.canal,
-        PEDIDO_PENDIENTE_ESTADO_PAGO,
-        pedidoPendiente.modalidad
-      ]
-    );
-
-    const idPedido = Number(pedidoResult.rows?.[0]?.id_pedido || 0);
-    if (!idPedido) {
-      throw {
-        httpStatus: 500,
-        code: 'PEDIDO_PENDIENTE_ID_NO_GENERADO',
-        publicMessage: 'No se pudo crear el pedido pendiente.'
-      };
-    }
-    ventasPerf.add('pedido_ms', pedidoStart);
-    const hasDetallePedidoConfiguracionMenu = await hasColumn(client, 'detalle_pedido', 'configuracion_menu');
-    const detalleStart = ventasPerf.now();
-    const pedidoLineRefs = [];
-    const detallePedidoRows = pedidoPendiente.pedido_lines.map((line) => ({
-      line,
-      configuracionMenu: buildComplementLineConfig(line)
-    }));
-
-    if (detallePedidoRows.length > 0) {
-      const detallePedidoParams = [];
-      let detallePedidoValues;
-      let detallePedidoResult;
-
-      if (hasDetallePedidoConfiguracionMenu) {
-        detallePedidoValues = detallePedidoRows.map((_, index) => {
-          const base = index * 9;
-          return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, true, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}::jsonb)`;
-        }).join(', ');
-        for (const { line, configuracionMenu } of detallePedidoRows) {
-          detallePedidoParams.push(
-            line.sub_total,
-            line.total_linea,
-            line.id_producto,
-            idPedido,
-            line.id_descuento,
-            line.id_receta,
-            line.cantidad,
-            line.observacion,
-            configuracionMenu ? JSON.stringify(configuracionMenu) : null
-          );
-        }
-        detallePedidoResult = await client.query(
-          `
-            INSERT INTO detalle_pedido (
-              sub_total_pedido,
-              total_pedido,
-              id_producto,
-              id_pedido,
-              id_descuento,
-              estado,
-              id_receta,
-              cantidad,
-              observacion,
-              configuracion_menu
-            )
-            VALUES ${detallePedidoValues}
-            RETURNING id_detalle_pedido
-          `,
-          detallePedidoParams
-        );
-      } else {
-        detallePedidoValues = detallePedidoRows.map((_, index) => {
-          const base = index * 8;
-          return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, true, $${base + 6}, $${base + 7}, $${base + 8})`;
-        }).join(', ');
-        for (const { line } of detallePedidoRows) {
-          detallePedidoParams.push(
-            line.sub_total,
-            line.total_linea,
-            line.id_producto,
-            idPedido,
-            line.id_descuento,
-            line.id_receta,
-            line.cantidad,
-            line.observacion
-          );
-        }
-        detallePedidoResult = await client.query(
-          `
-            INSERT INTO detalle_pedido (
-              sub_total_pedido,
-              total_pedido,
-              id_producto,
-              id_pedido,
-              id_descuento,
-              estado,
-              id_receta,
-              cantidad,
-              observacion
-            )
-            VALUES ${detallePedidoValues}
-            RETURNING id_detalle_pedido
-          `,
-          detallePedidoParams
-        );
-      }
-
-      detallePedidoRows.forEach((_, index) => {
-        const idDetallePedido = Number(detallePedidoResult.rows?.[index]?.id_detalle_pedido || 0);
-        pedidoLineRefs.push({ id_detalle_pedido: idDetallePedido });
-      });
-
-      await insertDetallePedidoExtrasBatch({
-        client,
-        lineRefs: pedidoLineRefs.map((ref, index) => ({
-          ...ref,
-          extras_detalle: detallePedidoRows[index]?.line?.extras_detalle || []
-        }))
-      });
-    }
-    ventasPerf.add('detalle_pedido_ms', detalleStart);
-
-    let cuentaDivididaResponse = null;
-    if (cuentaDivisionPlan) {
-      await persistCuentaDividida({
-        client,
-        plan: cuentaDivisionPlan,
-        idPedido,
-        lineRefs: pedidoLineRefs,
-        estadoInicial: 'PENDIENTE'
-      });
-      cuentaDivididaResponse = await fetchCuentaDividida(client, { idPedido });
-    }
-
-    const contextoPedidoStart = ventasPerf.now();
-    await client.query(
-      `
-        INSERT INTO public.pedidos_contexto (
-          id_pedido,
-          id_canal_pedido,
-          id_modalidad_entrega,
-          id_usuario_toma,
-          id_sesion_caja_origen,
-          observacion_contexto
-        )
-        VALUES ($1, $2, $3, $4, $5, $6)
-      `,
-      [
-        idPedido,
-        pedidoPendiente.id_canal_pedido,
-        pedidoPendiente.id_modalidad_entrega,
-        pedidoPendiente.id_usuario,
-        pedidoPendiente.id_sesion_caja,
-        pedidoPendiente.observacion_contexto
-      ]
-    );
-    ventasPerf.add('pedido_pendiente_contexto_ms', contextoPedidoStart);
-
-    const contactoSnapshot = await resolvePedidoContactoSnapshotForInsert(client, pedidoPendiente.contacto);
-    const contactoStart = ventasPerf.now();
-    await client.query(
-      `
-        INSERT INTO public.pedidos_contacto (
-          id_pedido,
-          nombre_contacto,
-          telefono_contacto,
-          telefono_normalizado,
-          dni,
-          rtn,
-          correo
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
-      `,
-      [
-        idPedido,
-        contactoSnapshot.nombre_contacto,
-        contactoSnapshot.telefono_contacto,
-        contactoSnapshot.telefono_normalizado,
-        contactoSnapshot.dni,
-        contactoSnapshot.rtn,
-        contactoSnapshot.correo
-      ]
-    );
-    ventasPerf.add('pedido_pendiente_contacto_ms', contactoStart);
-
-    const pagoControlStart = ventasPerf.now();
-    await client.query(
-      `
-        INSERT INTO public.pedidos_pago_control (
-          id_pedido,
-          id_estado_pago_pedido,
-          id_motivo_pago_pendiente,
-          monto_total,
-          monto_pagado,
-          monto_pendiente,
-          fecha_pago_confirmado,
-          id_usuario_confirma_pago,
-          id_sesion_caja_pago,
-          id_factura,
-          observacion_pago
-        )
-        VALUES ($1, $2, $3, $4, 0, $4, NULL, NULL, NULL, NULL, $5)
-      `,
-      [
-        idPedido,
-        pedidoPendiente.id_estado_pago_pedido,
-        pedidoPendiente.id_motivo_pago_pendiente,
-        pedidoPendiente.total,
-        pedidoPendiente.observacion_pago
-      ]
-    );
-    ventasPerf.add('pedido_pendiente_pago_control_ms', pagoControlStart);
-
-    if (pedidoPendiente.modalidad === 'DELIVERY') {
-      const deliverySnapshot = await resolvePedidoDeliverySnapshotForInsert(client, pedidoPendiente.delivery);
-      await client.query(
-        `
-          INSERT INTO public.pedidos_delivery (
-            id_pedido,
-            id_estado_delivery,
-            costo_envio,
-            nombre_receptor,
-            telefono_receptor,
-            direccion_entrega,
-            referencia_entrega,
-            observacion_delivery
-          )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        `,
-        [
-          idPedido,
-          pedidoPendiente.id_estado_delivery,
-          deliverySnapshot.costo_envio,
-          deliverySnapshot.nombre_receptor,
-          deliverySnapshot.telefono_receptor,
-          deliverySnapshot.direccion_entrega,
-          deliverySnapshot.referencia_entrega,
-          deliverySnapshot.observacion_delivery
-        ]
-      );
-    }
-
-    const inventoryOutcome = await validarYDescontarInventarioCajaPedido({
-      client,
-      idPedido,
-      idSucursal: pedidoPendiente.id_sucursal,
-      idUsuario: userId,
-      perf: ventasPerf
+    const { idPedido, responseBody } = await createPedidoPendienteLegacyInTransaction({
+      client, pedidoPendiente, userId, ventasPerf, cuentaDivisionPlan
     });
-
-    const baseResponseBody = {
-      message: 'Pedido pendiente creado correctamente.',
-      id_pedido: idPedido,
-      estado_pago: PEDIDO_PENDIENTE_ESTADO_PAGO,
-      estado_pedido: 'PENDIENTE',
-      origen_pedido: 'CAJA',
-      canal: pedidoPendiente.canal,
-      modalidad: pedidoPendiente.modalidad,
-      total: pedidoPendiente.total,
-      monto_pendiente: pedidoPendiente.total,
-      cuenta_dividida: cuentaDivididaResponse
-    };
-    await applyPedidoInitialOperationalRouting({ client, idPedido });
-    const responseBody = {
-      ...(await reconcileVentaResponseWithPersistedPedidoState({
-        client,
-        response: baseResponseBody
-      })),
-      ...(inventoryOutcome?.warning ? { warning: inventoryOutcome.warning } : {})
-    };
     const idempotencySuccessStart = ventasPerf.now();
     await saveExternalIdempotencySuccessIfNeeded({
       reservation: idempotencyReservation,
@@ -9303,6 +9364,10 @@ router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR
     if (!pedido) {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: true, code: 'PEDIDO_NO_ENCONTRADO', message: 'Pedido no encontrado.' });
+    }
+    if (pedido.id_cuenta_abierta) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: true, code: 'CUENTA_COBRO_CONSOLIDADO_REQUERIDO', message: 'Cobra este pedido desde su cuenta abierta.' });
     }
 
     const pagoControl = contextoBase.pago_control || null;

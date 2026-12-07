@@ -192,12 +192,15 @@ export const resolveReversionInventoryPolicies = async ({
   client,
   lines,
   pedidoContext,
+  pedidoContextsById = null,
   forUpdate = false
 }) => {
   const resolved = [];
   for (const line of Array.isArray(lines) ? lines : []) {
     const movements = await loadExactOriginalMovements({ client, line, forUpdate });
-    const policy = classifyLinePolicy({ line, movements, pedidoContext });
+    const originContext = pedidoContextsById instanceof Map
+      ? pedidoContextsById.get(Number(line.id_pedido_origen)) || null : pedidoContext;
+    const policy = classifyLinePolicy({ line, movements, pedidoContext: originContext });
     const requiereTrazabilidadFinal = Boolean(line.requiereTrazabilidad)
       || policy.exige_trazabilidad;
     const enrichedLine = {

@@ -18,6 +18,7 @@ import {
 } from '../routers/ventas/services/ventasReversionPaymentAllocationService.js';
 import {
   resolvePedidoReversionContext,
+  resolveFacturaPedidoContexts,
   resolveCancelledEstadoPedidoIdOrThrow
 } from '../routers/ventas/services/ventasReversionEligibilityService.js';
 import {
@@ -281,6 +282,7 @@ export const listFacturaReversiones = async ({ idFactura, idUsuario }) => {
           SELECT JSON_AGG(
             JSON_BUILD_OBJECT(
               'id_detalle_factura', rd.id_detalle_factura,
+              'id_pedido_origen', df.id_pedido,
               'tipo_item', rd.tipo_item,
               'id_producto', rd.id_producto,
               'id_receta', rd.id_receta,
@@ -376,6 +378,7 @@ export const createVentaReversion = async ({ idFactura, body, req, idUsuario, id
           f.fecha_hora_facturacion,
           f.fecha_operacion,
           f.id_pedido,
+          f.id_cuenta_abierta,
           f.id_cliente
         FROM public.facturas f
         WHERE f.id_factura = $1
@@ -390,6 +393,16 @@ export const createVentaReversion = async ({ idFactura, body, req, idUsuario, id
     const factura = facturaResult.rows[0];
     const idSucursal = Number(factura.id_sucursal || 0);
     assertSucursalAllowedForReversion(scope, idSucursal, 'crear');
+    const accountId = parsePositiveInt(factura.id_cuenta_abierta);
+    if (accountId) {
+      const account = await client.query(
+        `SELECT estado FROM public.cuentas_abiertas WHERE id_cuenta_abierta=$1 AND id_sucursal=$2 FOR UPDATE`,
+        [accountId,idSucursal]
+      );
+      if (account.rows[0]?.estado !== 'CERRADA') {
+        throw createReversionError(409,'VENTAS_REVERSION_CUENTA_INVALIDA','La cuenta no tiene un cierre valido.');
+      }
+    }
 
     // 3) bloquear cobros + resolver sesion original (facturas_cobros, no
     // facturas.id_sesion_caja)
@@ -422,10 +435,10 @@ export const createVentaReversion = async ({ idFactura, body, req, idUsuario, id
 
     // 7) bloquear pedido + validar elegibilidad de Cocina (venta directa
     // sin pedido: no hay nada que validar, se permite)
-    const pedidoContext = await resolvePedidoReversionContext({
-      client,
-      idPedido: factura.id_pedido
+    const pedidoContextsById = await resolveFacturaPedidoContexts({
+      client,factura,lines:facturaLines
     });
+    const pedidoContext = accountId ? null : pedidoContextsById.get(Number(factura.id_pedido)) || null;
 
     // 8) bloquear reversiones anteriores + calcular saldos reversables
     const reversedQtyMapBefore = await resolveAlreadyReversedQty(client, facturaId);
@@ -434,6 +447,7 @@ export const createVentaReversion = async ({ idFactura, body, req, idUsuario, id
     const reversionLines = await resolveReversionInventoryPolicies({
       client,
       pedidoContext,
+      pedidoContextsById: accountId ? pedidoContextsById : null,
       lines: resolveReversionLines({
         tipoReversion,
         requestedLines,
@@ -647,7 +661,17 @@ export const createVentaReversion = async ({ idFactura, body, req, idUsuario, id
     // un estado incorrecto o de confirmar la reversion financiera sin la
     // transicion de estado correspondiente.
     let estadoFinal = null;
-    if (accumulated.factura_totalmente_reversada && factura.id_pedido) {
+    if (accumulated.factura_totalmente_reversada && accountId) {
+      const idEstadoCancelado = await resolveCancelledEstadoPedidoIdOrThrow(client);
+      await client.query("SELECT set_config('jonnys.cuenta_reversion_id',$1,true)",[String(accountId)]);
+      for (const idPedido of [...pedidoContextsById.keys()].sort((a,b)=>a-b)) {
+        await client.query(
+          `UPDATE public.pedidos SET id_estado_pedido=$2,estado_pago='PAGO_ANULADO'
+            WHERE id_pedido=$1`,[idPedido,idEstadoCancelado]
+        );
+      }
+      estadoFinal = { estado_pago:'PAGO_ANULADO', estado_pedido:'CANCELADO' };
+    } else if (accumulated.factura_totalmente_reversada && factura.id_pedido) {
       const idEstadoCancelado = await resolveCancelledEstadoPedidoIdOrThrow(client);
       await client.query(
         `
@@ -659,6 +683,21 @@ export const createVentaReversion = async ({ idFactura, body, req, idUsuario, id
         [factura.id_pedido, idEstadoCancelado]
       );
       estadoFinal = { estado_pago: 'PAGO_ANULADO', estado_pedido: 'CANCELADO' };
+    }
+    if (accountId) {
+      const accountVersion = await client.query(
+        `UPDATE public.cuentas_abiertas SET version=version+1
+          WHERE id_cuenta_abierta=$1 RETURNING version`,[accountId]
+      );
+      await client.query(
+        `INSERT INTO public.cuentas_abiertas_historial
+          (id_cuenta_abierta,id_sucursal,tipo_evento,id_factura,id_usuario,version,detalle)
+         VALUES ($1,$2,'AJUSTE',$3,$4,$5,$6::jsonb)`,
+        [accountId,idSucursal,facturaId,userId,accountVersion.rows[0].version,
+         JSON.stringify({id_reversion:idReversion,monto_reversado:montoReversado,
+           id_pedidos:[...new Set(reversionLines.map((line)=>Number(line.id_pedido_origen)))],
+           factura_totalmente_reversada:accumulated.factura_totalmente_reversada})]
+      );
     }
     // Venta directa (sin pedido) totalmente reversada: facturas no tiene
     // columna de estado propia (confirmado en la auditoria de Fase 0); no

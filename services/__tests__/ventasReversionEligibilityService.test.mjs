@@ -32,49 +32,53 @@ describe('assertPedidoEligibleForReversion', () => {
     assert.equal(result.estado, 'EN_COCINA');
   });
 
-  it('15) EN_PREPARACION -> bloqueado (VENTAS_REVERSION_PREPARACION_INICIADA)', async () => {
+  it('15) EN_PREPARACION informa preparacion iniciada para la politica de inventario', async () => {
     const client = makeClient([[/FROM public\.pedidos/, () => pedidoRow('En preparacion')]]);
-    await assert.rejects(
-      assertPedidoEligibleForReversion({ client, idPedido: 254 }),
-      (err) => {
-        assert.equal(err.httpStatus, 409);
-        assert.equal(err.code, 'VENTAS_REVERSION_PREPARACION_INICIADA');
-        return true;
-      }
-    );
+    const context = await assertPedidoEligibleForReversion({ client, idPedido: 254 });
+    assert.equal(context.estado, 'EN_PREPARACION');
+    assert.equal(context.preparacion_iniciada, true);
   });
 
-  it('16) en_preparacion_at no nulo bloquea aunque el texto diga EN_COCINA', async () => {
+  it('16) en_preparacion_at conserva evidencia aunque el texto diga EN_COCINA', async () => {
     const client = makeClient([[/FROM public\.pedidos/, () => pedidoRow('En cocina', new Date())]]);
-    await assert.rejects(
-      assertPedidoEligibleForReversion({ client, idPedido: 254 }),
-      (err) => err.code === 'VENTAS_REVERSION_PREPARACION_INICIADA'
-    );
+    const context = await assertPedidoEligibleForReversion({ client, idPedido: 254 });
+    assert.equal(context.estado, 'EN_COCINA');
+    assert.equal(context.preparacion_iniciada, true);
   });
 
-  it('LISTO_PARA_ENTREGA -> bloqueado', async () => {
+  it('LISTO_PARA_ENTREGA queda en contexto, sin cancelar la reversión financiera', async () => {
     const client = makeClient([[/FROM public\.pedidos/, () => pedidoRow('Listo para entrega')]]);
-    await assert.rejects(assertPedidoEligibleForReversion({ client, idPedido: 254 }));
+    const context = await assertPedidoEligibleForReversion({ client, idPedido: 254 });
+    assert.equal(context.estado, 'LISTO_PARA_ENTREGA');
+    assert.equal(context.preparacion_iniciada, true);
   });
 
-  it('COMPLETADO -> bloqueado', async () => {
+  it('COMPLETADO conserva el origen operativo de la reversión', async () => {
     const client = makeClient([[/FROM public\.pedidos/, () => pedidoRow('Completado')]]);
-    await assert.rejects(assertPedidoEligibleForReversion({ client, idPedido: 254 }));
+    const context = await assertPedidoEligibleForReversion({ client, idPedido: 254 });
+    assert.equal(context.estado, 'COMPLETADO');
+    assert.equal(context.preparacion_iniciada, true);
   });
 
-  it('NO_ENTREGADO -> bloqueado', async () => {
+  it('NO_ENTREGADO conserva el origen operativo de la reversión', async () => {
     const client = makeClient([[/FROM public\.pedidos/, () => pedidoRow('No entregado')]]);
-    await assert.rejects(assertPedidoEligibleForReversion({ client, idPedido: 254 }));
+    const context = await assertPedidoEligibleForReversion({ client, idPedido: 254 });
+    assert.equal(context.estado, 'NO_ENTREGADO');
+    assert.equal(context.preparacion_iniciada, true);
   });
 
-  it('CANCELADO -> bloqueado', async () => {
+  it('CANCELADO se informa y no se confunde con una cuenta abierta', async () => {
     const client = makeClient([[/FROM public\.pedidos/, () => pedidoRow('Cancelado')]]);
-    await assert.rejects(assertPedidoEligibleForReversion({ client, idPedido: 254 }));
+    const context = await assertPedidoEligibleForReversion({ client, idPedido: 254 });
+    assert.equal(context.estado, 'CANCELADO');
+    assert.equal(context.preparacion_iniciada, false);
   });
 
-  it('estado no reconocido -> bloqueado (fail closed)', async () => {
+  it('estado no reconocido conserva incertidumbre para la política posterior', async () => {
     const client = makeClient([[/FROM public\.pedidos/, () => pedidoRow('Estado inventado xyz')]]);
-    await assert.rejects(assertPedidoEligibleForReversion({ client, idPedido: 254 }));
+    const context = await assertPedidoEligibleForReversion({ client, idPedido: 254 });
+    assert.equal(context.estado, 'DESCONOCIDO');
+    assert.equal(context.preparacion_iniciada, false);
   });
 
   it('17) venta directa (sin id_pedido) -> permitido, no inventa estado de Cocina', async () => {

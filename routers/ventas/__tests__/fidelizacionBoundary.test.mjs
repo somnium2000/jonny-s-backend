@@ -219,9 +219,11 @@ describe('Frontera Ventas -> Fidelizacion (modules/fidelizacion)', () => {
     const reservaIdx = handler.indexOf('reservePaidInvoiceAccumulation(');
     const guardIdx = handler.lastIndexOf('if (pedidoPagadoCompleto) {', reservaIdx);
     assert.notEqual(guardIdx, -1, 'la reserva debe estar dentro de un bloque if (pedidoPagadoCompleto)');
-    // El unico codigo entre el guard y la reserva es la confirmacion legada del pedido.
-    const entreGuardYReserva = handler.slice(guardIdx, reservaIdx);
-    assert.doesNotMatch(entreGuardYReserva, /\n\s*\}/, 'la reserva no debe quedar fuera del bloque del guard');
+    // El guard incluye validaciones de inventario con bloques anidados; la
+    // reserva debe preceder al cierre del guard y al armado del COMMIT.
+    assert.match(handler.slice(reservaIdx),
+      /^reservePaidInvoiceAccumulation\(\{ client, idFactura \}\);\s*\}\s*const commitStart/,
+      'la reserva debe permanecer dentro del guard de pago completo');
   });
 
   it('respuesta 201 intacta aunque la reserva falle: reservePaidInvoiceAccumulation nunca lanza', async () => {
@@ -241,7 +243,7 @@ describe('Frontera Ventas -> Fidelizacion (modules/fidelizacion)', () => {
     assert.equal(outcome.reason, 'SAVEPOINT_ERROR');
   });
 
-  it('multicanal: ningun archivo de routers/ fuera de ventas.js crea una factura (INSERT INTO public.facturas)', async () => {
+  it('multicanal: solo Ventas y el cierre consolidado reservan fidelizacion al crear facturas', async () => {
     const routersDir = fileURLToPath(new URL('../../../routers', import.meta.url));
     const files = await listSourceFilesRecursive(routersDir);
     assert.ok(files.length > 5, 'la lista de archivos de routers/ parece incompleta');
@@ -258,10 +260,13 @@ describe('Frontera Ventas -> Fidelizacion (modules/fidelizacion)', () => {
     }
 
     assert.deepEqual(
-      offenders,
-      ['ventas.js'],
-      `solo routers/ventas.js debe crear facturas; si se agrego un canal de pago nuevo (${offenders.filter((f) => f !== 'ventas.js').join(', ')}), debe conectarse a notifyPaidInvoice antes de crear facturas ahi`
+      offenders.sort(),
+      ['ventas.js', path.join('ventas', 'handlers', 'cuentasAbiertasHandlers.js')].sort(),
+      `solo Ventas puede crear facturas; otro canal (${offenders.join(', ')}) requiere reserva y notificacion de fidelizacion`
     );
+    const accountSource = await readFile(path.join(routersDir, 'ventas', 'handlers', 'cuentasAbiertasHandlers.js'), 'utf8');
+    assert.match(accountSource, /reservePaidInvoiceAccumulation\(\{client,idFactura\}\)/);
+    assert.match(accountSource, /afterCommit:\(\)=>deps\.notifyPaidInvoice\(\{idFactura\}\)/);
   });
 
   it('multicanal: ningun archivo de routers/ fuera de ventas.js (y sus propios helpers) escribe PAGADO_CONFIRMADO/monto_pendiente=0', async () => {

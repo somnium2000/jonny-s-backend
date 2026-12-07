@@ -41,7 +41,8 @@ test('fallback legacy se aplica despues de datos estructurados y WEB gana a deli
 });
 
 test('GET cocina incorpora contexto canónico y expone contrato KDS sin inferencia antigua', async () => {
-  const source = await readFile(new URL('../routers/cocina.js', import.meta.url), 'utf8');
+  const source = (await readFile(new URL('../routers/cocina.js', import.meta.url), 'utf8'))
+    .replace(/\r\n/g, '\n');
   assert.match(source, /pedidos_contexto/);
   assert.match(source, /cat_pedidos_canales/);
   assert.match(source, /cat_pedidos_modalidades_entrega/);
@@ -52,7 +53,8 @@ test('GET cocina incorpora contexto canónico y expone contrato KDS sin inferenc
 });
 
 test('busqueda SQL replica precedencia WEB delivery local y no inventa local', async () => {
-  const source = await readFile(new URL('../routers/cocina.js', import.meta.url), 'utf8');
+  const source = (await readFile(new URL('../routers/cocina.js', import.meta.url), 'utf8'))
+    .replace(/\r\n/g, '\n');
   const searchStart = source.indexOf("OR CASE\n                 WHEN (");
   const searchEnd = source.indexOf('END ILIKE ${qNormalizedParam}', searchStart);
   const originCase = source.slice(searchStart, searchEnd);

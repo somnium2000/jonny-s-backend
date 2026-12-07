@@ -23,7 +23,7 @@ describe('GET /ventas/pedidos-pendientes — Escenario A/C/D: el saldo financier
     const fnBody = source.slice(fnStart, fnStart + 6000);
     assert.doesNotMatch(fnBody, /cobrableFacturaScopeSql/, 'la variable/condicion que bloqueaba pedidos con factura parcial debe estar eliminada');
     assert.doesNotMatch(fnBody, /hasPendingSplitDivisionSql/, 'ya no debe exigir una fila PENDIENTE en ventas_cuenta_divisiones para considerar el pedido cobrable');
-    assert.match(fnBody, /const filters = \[\s*'UPPER\(TRIM\(ppc\.estado_pago_codigo\)\) = \$1',\s*'COALESCE\(ppc\.monto_pendiente, 0\) > 0'\s*\];/);
+    assert.match(fnBody, /const filters = \[\s*'UPPER\(TRIM\(ppc\.estado_pago_codigo\)\) = \$1',\s*'COALESCE\(ppc\.monto_pendiente, 0\) > 0',\s*'p\.id_cuenta_abierta IS NULL'\s*\];/);
   });
 
   it('el listado usa el arreglo compartido EXCLUDED_PEDIDOS_PENDIENTES_ESTADOS (nunca uno literal duplicado)', () => {
@@ -63,12 +63,17 @@ describe('GET /ventas/pedidos-pendientes — Escenario A/C/D: el saldo financier
   });
 });
 
-describe('GET /ventas/:id — puede_cobrar (detalle) usa la misma regla simplificada', () => {
-  it('ya no depende de f.id_factura IS NULL ni de divisiones_pendientes_count', () => {
-    const block = source.match(/\(\s*UPPER\(TRIM\(COALESCE\(ppc\.estado_pago_codigo, ''\)\)\) = '\$\{PEDIDO_PENDIENTE_ESTADO_PAGO\}'\s*AND COALESCE\(ppc\.monto_pendiente, 0\) > 0\s*\) AS puede_cobrar,/)?.[0];
-    assert.ok(block, 'no se encontro la expresion simplificada de puede_cobrar en GET /ventas/:id');
-    assert.doesNotMatch(block, /divisiones_pendientes_count/);
-    assert.doesNotMatch(block, /f\.id_factura IS NULL/);
+describe('GET /ventas/pedidos-menu — cobro de pedido vinculado', () => {
+  it('conserva el saldo dividido cobrable y excluye pedidos de cuenta abierta', () => {
+    const start = source.indexOf("router.get('/ventas/pedidos-menu'");
+    const block = source.slice(start, start + 18000);
+    const payable = block.match(/\(\s*UPPER\(TRIM\(COALESCE\(ppc\.estado_pago_codigo, ''\)\)\) = '\$\{PEDIDO_PENDIENTE_ESTADO_PAGO\}'[\s\S]*?\) AS puede_cobrar,/)?.[0] || '';
+    assert.ok(start > -1, 'no se encontro la ruta del tablero');
+    assert.match(payable, /AND COALESCE\(ppc\.monto_pendiente, 0\) > 0/);
+    assert.match(payable, /\$\{hasCuentaAbierta \? 'AND p\.id_cuenta_abierta IS NULL' : ''\}/);
+    assert.match(block, /\$\{hasCuentaAbierta \? 'p\.id_cuenta_abierta' : 'NULL::bigint AS id_cuenta_abierta'\}/);
+    assert.doesNotMatch(payable, /divisiones_pendientes_count/);
+    assert.doesNotMatch(payable, /f\.id_factura IS NULL/);
   });
 });
 
