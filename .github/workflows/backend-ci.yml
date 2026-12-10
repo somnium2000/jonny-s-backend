@@ -29,7 +29,9 @@ jobs:
         env:
           SUPABASE_URL: http://127.0.0.1:1
           SUPABASE_SERVICE_KEY: ci-inert-test-key
-      - run: docker build -t jonnys-backend-ci .
+      - run: |
+          docker build --build-arg GIT_SHA="$GITHUB_SHA" -t jonnys-backend-ci .
+          test "$(docker image inspect jonnys-backend-ci --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
       - name: Validate invalid runtime fails
         run: |
           if docker run --rm -e PROCESS_ROLE=invalid jonnys-backend-ci; then

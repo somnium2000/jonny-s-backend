@@ -1,5 +1,8 @@
 FROM node:22-alpine
 
+ARG GIT_SHA
+LABEL org.opencontainers.image.revision="${GIT_SHA}"
+
 WORKDIR /usr/src/app
 
 ENV NODE_ENV=production
