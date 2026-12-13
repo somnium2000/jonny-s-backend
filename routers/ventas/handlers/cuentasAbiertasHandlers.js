@@ -440,7 +440,7 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       for(const row of orders.rows){
         const value=money(row.total);
         const orderState=String(row.estado_pedido_descripcion||'').toUpperCase().replace(/[\s-]+/g,'_');
-        if(Number(row.id_sucursal)!==idSucursal || String(row.estado_pago_codigo).toUpperCase()!=='PENDIENTE'
+        if(Number(row.id_sucursal)!==idSucursal || String(row.estado_pago_codigo).trim().toUpperCase()!=='PENDIENTE_PAGO'
           || ['CANCELADO','ANULADO','CANCELADO_POR_NO_PAGO','CANCELADO_TIMEOUT'].includes(orderState)
           || money(row.monto_total)!==value || money(row.monto_pendiente)!==value
           || money(row.monto_pagado)!==0n || row.id_factura) {

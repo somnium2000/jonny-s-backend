@@ -2014,24 +2014,24 @@ const uncollectedPublicOrder = `NOT EXISTS (
   WHERE pc.id_pedido = p.id_pedido AND pc.monto_pagado > 0
 )`;
 
-const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [], idPedido = null }) => {
+const expirePendingPublicOrders = async ({
+  client, allowedSucursalIds = [], idPedido = null, idEstadoElegible = null
+}) => {
   const hasEstadoPago = await hasPedidosColumn(client, 'estado_pago');
   const hasValidacionVence = await hasPedidosColumn(client, 'validacion_pago_vence_at');
   if (!hasEstadoPago || !hasValidacionVence) {
     return { applied: false, expiredCount: 0 };
   }
 
-  const idEstadoPendiente = await resolveEstadoPedidoIdByCode(client, 'PENDIENTE');
-  if (!idEstadoPendiente) return { applied: false, expiredCount: 0 };
-
-  const idEstadoCancelado =
-    (await resolveEstadoPedidoIdByCode(client, 'CANCELADO')) || idEstadoPendiente;
+  const idEstadoVencible = idEstadoElegible ?? await resolveEstadoPedidoIdByCode(client, 'PENDIENTE');
+  const idEstadoCancelado = await resolveEstadoPedidoIdByCode(client, 'CANCELADO');
+  if (!idEstadoVencible || !idEstadoCancelado) return { applied: false, expiredCount: 0 };
 
   const hasCanceladoPorTimeoutAt = await hasPedidosColumn(client, 'cancelado_por_timeout_at');
   const hasCuentaAbierta = await hasPedidosColumn(client, 'id_cuenta_abierta');
 
   const params = [
-    idEstadoPendiente,
+    idEstadoVencible,
     PEDIDO_ESTADO_PAGO.PENDIENTE_VALIDACION,
     PEDIDO_ESTADO_PAGO.CANCELADO_TIMEOUT,
     idEstadoCancelado
@@ -2052,23 +2052,59 @@ const expirePendingPublicOrders = async ({ client, allowedSucursalIds = [], idPe
     ? `cancelado_por_timeout_at = ${publicOrderLocalNow},`
     : '';
 
+  // Keep both states in one statement for the list route and the transactional routes.
+  // Lock the order before checking the payment control, in the same order as Caja.
   const updateResult = await client.query(
     `
-      UPDATE pedidos p
+      WITH estado_pago_cancelado AS (
+        SELECT id_estado_pago_pedido
+        FROM public.cat_pedidos_estados_pago
+        WHERE UPPER(TRIM(codigo)) = 'CANCELADO_POR_NO_PAGO' AND COALESCE(estado, true)
+        ORDER BY id_estado_pago_pedido
+        LIMIT 1
+      ), pedidos_vencidos AS (
+        SELECT p.id_pedido
+        FROM public.pedidos p
+        WHERE p.origen_pedido = 'MENU'
+          AND p.id_estado_pedido = $1
+          AND UPPER(TRIM(COALESCE(p.estado_pago, ''))) = $2
+          AND p.validacion_pago_vence_at IS NOT NULL
+          AND p.validacion_pago_vence_at <= ${publicOrderLocalNow}
+          AND ${uncollectedPublicOrder}
+          ${hasCuentaAbierta ? 'AND p.id_cuenta_abierta IS NULL' : ''}
+          ${sucursalClause}
+          ${pedidoClause}
+        ORDER BY p.id_pedido
+        FOR UPDATE OF p
+      ), pagos_cancelados AS (
+        UPDATE public.pedidos_pago_control pc
+        SET id_estado_pago_pedido = cancelado.id_estado_pago_pedido,
+            fecha_actualizacion = ${publicOrderLocalNow}
+        FROM pedidos_vencidos vencido CROSS JOIN estado_pago_cancelado cancelado
+        WHERE pc.id_pedido_pago_control = (
+          SELECT control.id_pedido_pago_control
+          FROM public.pedidos_pago_control control
+          WHERE control.id_pedido = vencido.id_pedido
+          ORDER BY control.id_pedido_pago_control DESC
+          LIMIT 1
+        )
+          AND COALESCE(pc.monto_pagado, 0) = 0
+          AND pc.id_factura IS NULL
+          AND pc.id_estado_pago_pedido IN (
+            SELECT id_estado_pago_pedido
+            FROM public.cat_pedidos_estados_pago
+            WHERE UPPER(TRIM(codigo)) IN ('PENDIENTE_PAGO', 'PENDIENTE_VALIDACION')
+          )
+        RETURNING pc.id_pedido
+      )
+      UPDATE public.pedidos p
       SET
         estado_pago = $3,
         id_estado_pedido = $4,
         ${timeoutSetSql}
         fecha_hora_pedido = p.fecha_hora_pedido
-      WHERE p.origen_pedido = 'MENU'
-        AND p.id_estado_pedido = $1
-        AND UPPER(TRIM(COALESCE(p.estado_pago, ''))) = $2
-        AND p.validacion_pago_vence_at IS NOT NULL
-        AND p.validacion_pago_vence_at <= ${publicOrderLocalNow}
-        AND ${uncollectedPublicOrder}
-        ${hasCuentaAbierta ? 'AND p.id_cuenta_abierta IS NULL' : ''}
-        ${sucursalClause}
-        ${pedidoClause}
+      FROM pagos_cancelados pc
+      WHERE p.id_pedido = pc.id_pedido
       RETURNING p.id_pedido
     `,
     params
@@ -7115,10 +7151,9 @@ router.post('/ventas/pedidos-menu/:id/confirmar-pago', checkPermission(['VENTAS_
     }
 
     if (pedido.validacion_vencida) {
-      await client.query(
-        'UPDATE pedidos SET estado_pago = $2 WHERE id_pedido = $1',
-        [idPedido, PEDIDO_ESTADO_PAGO.CANCELADO_TIMEOUT]
-      );
+      await expirePendingPublicOrders({
+        client, allowedSucursalIds, idPedido, idEstadoElegible: Number(pedido.id_estado_pedido)
+      });
       await client.query('COMMIT');
       return res.status(409).json({
         error: true,

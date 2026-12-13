@@ -65,9 +65,11 @@ const schema = `
   CREATE TABLE pedidos (id_pedido serial PRIMARY KEY,fecha_hora_pedido timestamp,validacion_pago_vence_at timestamp,
     cancelado_por_timeout_at timestamp,visible_en_cocina_at timestamp,descripcion_pedido text,descripcion_envio text,sub_total numeric,isv numeric,total numeric,
     id_estado_pedido int,id_sucursal int,id_cliente int,id_usuario int,origen_pedido text,estado_pago text,tipo_entrega text,
-    canal text,pago_confirmado_at timestamp,id_cuenta_abierta bigint);
-  CREATE TABLE pedidos_contacto (id_pedido int REFERENCES pedidos,nombre_contacto text,telefono_contacto text,telefono_normalizado text,correo text);
-  CREATE TABLE pedidos_contexto (id_pedido int REFERENCES pedidos,id_canal_pedido int,id_modalidad_entrega int,observacion_contexto text);
+    canal text,pago_confirmado_at timestamp,id_usuario_pago_confirmado int);
+  CREATE TABLE pedidos_contacto (id_pedido_contacto serial PRIMARY KEY,id_pedido int REFERENCES pedidos,
+    nombre_contacto text,telefono_contacto text,telefono_normalizado text,correo text);
+  CREATE TABLE pedidos_contexto (id_pedido_contexto serial PRIMARY KEY,id_pedido int REFERENCES pedidos,
+    id_canal_pedido int,id_modalidad_entrega int,observacion_contexto text);
   CREATE TABLE pedidos_pago_control (id_pedido_pago_control serial PRIMARY KEY,id_pedido int REFERENCES pedidos,
     id_estado_pago_pedido int,monto_total numeric,monto_pagado numeric,monto_pendiente numeric,observacion_pago text,
     fecha_pago_confirmado timestamp,id_sesion_caja_pago bigint,id_usuario_confirma_pago int,id_factura int,fecha_actualizacion timestamp);
@@ -110,7 +112,8 @@ const schema = `
     (7,'PENDIENTE'),(9,'LISTO PARA ENTREGA'),(10,'CANCELADO');
   INSERT INTO cat_pedidos_canales VALUES (3,'MENU_PUBLICO',true);
   INSERT INTO cat_pedidos_modalidades_entrega VALUES (4,'CONSUMO_LOCAL',true),(5,'RECOGER',true),(6,'DELIVERY',true);
-  INSERT INTO cat_pedidos_estados_pago VALUES (8,'PENDIENTE_PAGO',true),(18,'PENDIENTE_VALIDACION',true),(19,'PAGADO_CONFIRMADO',true);
+  INSERT INTO cat_pedidos_estados_pago VALUES (8,'PENDIENTE_PAGO',true),(18,'PENDIENTE_VALIDACION',true),
+    (19,'PAGADO_CONFIRMADO',true),(31,'CANCELADO_POR_NO_PAGO',false),(32,'CANCELADO_POR_NO_PAGO',true);
   INSERT INTO cat_delivery_estados VALUES (9,'PENDIENTE',true);
 `;
 
@@ -142,6 +145,8 @@ const salesSchema = `
   CREATE TABLE detalle_facturas (id_detalle_factura serial PRIMARY KEY,id_factura int,id_producto int,id_descuento int,cantidad numeric,
     precio_unitario numeric,sub_total numeric,total_detalle numeric,id_pedido int,id_detalle_pedido int,tipo_item text,id_receta int,origen_snapshot jsonb);
   CREATE TABLE detalle_facturas_origen (id_detalle_factura int PRIMARY KEY,id_detalle_pedido int,tipo_item text,id_producto int,id_receta int,origen_snapshot jsonb);
+  CREATE TABLE detalle_factura_extras (id_detalle_factura_extra serial PRIMARY KEY,id_detalle_factura int);
+  CREATE TABLE descuentos (id_descuento int PRIMARY KEY,monto_descuento numeric);
   CREATE TABLE facturacion_correlativos_diarios (id_correlativo serial,id_sucursal int,fecha_operacion date,tipo_documento text,prefijo text,
     ultimo_numero int,actualizado_en timestamp,UNIQUE(id_sucursal,fecha_operacion,tipo_documento));
   CREATE TABLE facturacion_config_sucursal (id_config serial,id_sucursal int UNIQUE,prefijo_venta text,prefijo_reversion text,
@@ -159,6 +164,7 @@ const salesSchema = `
   CREATE TABLE usuarios (id_usuario int PRIMARY KEY,nombre_usuario text,id_empleado int);
   CREATE TABLE empleados (id_empleado int PRIMARY KEY,id_persona int);
   CREATE TABLE personas (id_persona int PRIMARY KEY,nombre text,apellido text);
+  CREATE TABLE clientes (id_cliente int PRIMARY KEY,id_persona int);
   CREATE TABLE combos (id_combo int PRIMARY KEY);
   INSERT INTO usuarios VALUES (10,'operador-sintético',NULL);
   INSERT INTO cajas VALUES (1,1,true,'SINTETICA','Caja de prueba');
@@ -192,6 +198,13 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
       AND id_ref IS NOT NULL AND id_detalle_pedido IS NOT NULL
       AND origen_consumo IS NOT NULL AND id_producto IS NOT NULL`);
   await pool.query(salesSchema);
+  for (const migration of [
+    '20261206161712_cuentas_abiertas_v1.sql',
+    '20261206163903_cuentas_abiertas_guardias_v2.sql',
+    '20261206165124_cuentas_abiertas_snapshot_hijos_v3.sql'
+  ]) {
+    await pool.query(await readFile(new URL('../sql/' + migration, import.meta.url), 'utf8'));
+  }
   const alertSql = await readFile(new URL('../sql/2026-06-03_03_pedidos_inventario_alertas.sql', import.meta.url), 'utf8');
   const alertTable = alertSql.match(/^CREATE TABLE IF NOT EXISTS public\.pedidos_inventario_alertas \([\s\S]*?^\);/m)?.[0];
   assert.ok(alertTable);
@@ -275,7 +288,13 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
   const { default: cocina } = await import('../routers/cocina.js');
   const { fetchProductoMap } = await import('../routers/ventas/services/ventasReadService.js');
   const { validarYDescontarPedido } = await import('../services/inventarioPedidoService.js');
+  const requestFixtures = new Map();
+  let nextRequestFixture = 0;
   const app = express();
+  app.use((req, res, next) => {
+    const fixture = requestFixtures.get(req.get('x-commercial-test-fixture'));
+    return fixture ? hooks.run(fixture, next) : next();
+  });
   app.use(express.json());
   const authenticateFixture = (req, res, next) => {
     req.publicMenu = { auth };
@@ -303,11 +322,22 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
       business: { contacto: contact, pago: { metodo: 'caja' }, ...business }
     });
   const request = async (path, { method = 'GET', data, headers = {} } = {}) => {
-    const response = await fetch(baseUrl + path, {
-      method, headers: { 'content-type': 'application/json', ...headers },
-      body: data === undefined ? undefined : JSON.stringify(data)
-    });
-    return { status: response.status, body: await response.json() };
+    const requestHeaders = { 'content-type': 'application/json', ...headers };
+    const fixture = hooks.getStore();
+    const fixtureId = fixture ? String(++nextRequestFixture) : null;
+    if (fixtureId) {
+      requestFixtures.set(fixtureId, fixture);
+      requestHeaders['x-commercial-test-fixture'] = fixtureId;
+    }
+    try {
+      const response = await fetch(baseUrl + path, {
+        method, headers: requestHeaders,
+        body: data === undefined ? undefined : JSON.stringify(data)
+      });
+      return { status: response.status, body: await response.json() };
+    } finally {
+      if (fixtureId) requestFixtures.delete(fixtureId);
+    }
   };
   const postJson = (path, data, headers) => request(path, { method: 'POST', data, headers });
   const prepare = (id, estadoDestino = 'EN_PREPARACION') =>
@@ -838,6 +868,19 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     assert.equal(created.status, 201, JSON.stringify(created.body));
     return created.body.data.id_pedido;
   };
+  const expire = (id) => query(`UPDATE pedidos SET validacion_pago_vence_at =
+    (NOW() AT TIME ZONE 'America/Tegucigalpa') - interval '1 minute' WHERE id_pedido=$1`, [id]);
+  const createAccountFixture = async () => (await query(`
+    INSERT INTO cuentas_abiertas (id_sucursal,id_usuario_apertura,id_sesion_caja_apertura)
+    VALUES (1,10,1) RETURNING id_cuenta_abierta::int AS id
+  `)).rows[0].id;
+  const paymentState = async (id) => (await query(`
+    SELECT p.estado_pago,c.codigo,p.cancelado_por_timeout_at,
+      pc.id_estado_pago_pedido,pc.monto_pagado::float8 AS pagado,pc.monto_pendiente::float8 AS pendiente
+    FROM pedidos p
+    JOIN pedidos_pago_control pc USING (id_pedido)
+    JOIN cat_pedidos_estados_pago c USING (id_estado_pago_pedido)
+    WHERE p.id_pedido=$1`, [id])).rows[0];
 
   await t.test('el vencimiento del menú respeta los diez minutos en sesiones UTC, Honduras y Asia', async () => {
     for (const timezone of ['UTC', 'America/Tegucigalpa', 'Asia/Tokyo']) {
@@ -851,8 +894,7 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
             SELECT EXTRACT(EPOCH FROM (validacion_pago_vence_at-fecha_hora_pedido))::int AS segundos
             FROM pedidos WHERE id_pedido=$1`, [fresh]);
           assert.equal(deadline.segundos, 600);
-          await query(`UPDATE pedidos SET validacion_pago_vence_at =
-            (NOW() AT TIME ZONE 'America/Tegucigalpa') - interval '1 minute' WHERE id_pedido=$1`, [expired]);
+          await expire(expired);
 
           const confirmed = await confirmPayment(fresh);
           assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
@@ -866,6 +908,18 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
               abs(EXTRACT(EPOCH FROM (cancelado_por_timeout_at - (NOW() AT TIME ZONE 'America/Tegucigalpa')))) < 10 AS local
             FROM pedidos WHERE id_pedido=$1`, [expired]);
           assert.deepEqual(cancelled, { estado_pago: 'CANCELADO_TIMEOUT', local: true });
+          const control = await paymentState(expired);
+          assert.equal(control.codigo, 'CANCELADO_POR_NO_PAGO');
+          assert.equal(control.id_estado_pago_pedido, 32);
+          assert.equal(control.pagado, 0);
+          assert.equal(control.pendiente, 50);
+          const recovered = await postJson('/api/public-menu/pedidos/recuperar', {
+            id_sucursal: 1, idempotency_key: key + '-vencido'
+          });
+          assert.equal(recovered.status, 200);
+          assert.equal(recovered.body.data.estado_pago, 'CANCELADO_POR_NO_PAGO');
+          assert.deepEqual(await registeredSale(expired), []);
+          assert.deepEqual(await productMovements(expired), []);
         });
       } finally {
         await sessionPool.end();
@@ -876,8 +930,9 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
   await t.test('un pedido ligado a cuenta abierta conserva el cobro consolidado incluso si su plazo venció', async () => {
     const key = 'pm-h-cuenta-abierta-plazo';
     const id = await postProducts(key);
-    await query(`UPDATE pedidos SET id_cuenta_abierta = 99, validacion_pago_vence_at =
-      (NOW() AT TIME ZONE 'America/Tegucigalpa') - interval '1 minute' WHERE id_pedido=$1`, [id]);
+    const account = await createAccountFixture();
+    await query('UPDATE pedidos SET id_cuenta_abierta=$2 WHERE id_pedido=$1', [id, account]);
+    await expire(id);
 
     const confirmed = await confirmPayment(id);
     assert.equal(confirmed.status, 409, JSON.stringify(confirmed.body));
@@ -889,7 +944,156 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     assert.deepEqual(await productMovements(id), []);
     const { rows: [order] } = await query(`SELECT estado_pago, cancelado_por_timeout_at, id_cuenta_abierta::int AS cuenta
       FROM pedidos WHERE id_pedido = $1`, [id]);
-    assert.deepEqual(order, { estado_pago: 'PENDIENTE_VALIDACION', cancelado_por_timeout_at: null, cuenta: 99 });
+    assert.deepEqual(order, { estado_pago: 'PENDIENTE_VALIDACION', cancelado_por_timeout_at: null, cuenta: account });
+    assert.equal((await paymentState(id)).codigo, 'PENDIENTE_PAGO');
+  });
+
+  await t.test('el vencimiento al confirmar un pedido listo exige un estado canónico activo', async () => {
+    const id = await postProducts('pm-lnd04ir-listo-vencido');
+    await query('UPDATE pedidos SET id_estado_pedido=9 WHERE id_pedido=$1', [id]);
+    await expire(id);
+    const initial = await paymentState(id);
+    await query('UPDATE cat_pedidos_estados_pago SET estado=false WHERE id_estado_pago_pedido=32');
+    try {
+      assert.equal((await confirmPayment(id)).status, 409);
+      assert.deepEqual(await paymentState(id), initial);
+    } finally {
+      await query('UPDATE cat_pedidos_estados_pago SET estado=true WHERE id_estado_pago_pedido=32');
+    }
+    assert.equal((await confirmPayment(id)).status, 409);
+    const cancelled = await paymentState(id);
+    assert.equal(cancelled.estado_pago, 'CANCELADO_TIMEOUT');
+    assert.equal(cancelled.codigo, 'CANCELADO_POR_NO_PAGO');
+    assert.deepEqual(await registeredSale(id), []);
+    assert.deepEqual(await productMovements(id), []);
+  });
+
+  await t.test('vencimiento por listado concurrente protege un abono mientras espera el bloqueo', async () => {
+    const expired = await postProducts('pm-lnd04ir-listado-vencido');
+    const partial = await postProducts('pm-lnd04ir-listado-abono');
+    await expire(expired);
+    await expire(partial);
+    const writer = await pool.connect();
+    const sweepPool = new pg.Pool({ ...connection, application_name: 'lnd04ir-expiry-sweep' });
+    try {
+      await writer.query('BEGIN');
+      await writer.query('UPDATE pedidos_pago_control SET monto_pagado=10,monto_pendiente=40 WHERE id_pedido=$1', [partial]);
+      const firstSweep = hooks.run({ pool: sweepPool }, () => request('/ventas/pedidos-menu?id_sucursal=1'));
+      let waitingForPayment = false;
+      for (let attempt = 0; attempt < 80 && !waitingForPayment; attempt += 1) {
+        const waiting = await query(`SELECT 1 FROM pg_stat_activity
+          WHERE application_name='lnd04ir-expiry-sweep' AND wait_event_type='Lock'
+            AND query LIKE '%estado_pago_cancelado AS%'`);
+        waitingForPayment = waiting.rowCount > 0;
+        if (!waitingForPayment) await delay(25);
+      }
+      assert.ok(waitingForPayment, 'El listado debe esperar el control de pago bloqueado');
+      const secondSweep = request('/ventas/pedidos-menu?id_sucursal=1');
+      await writer.query('COMMIT');
+      const scans = await Promise.all([firstSweep, secondSweep]);
+      assert.deepEqual(scans.map(({ status }) => status), [200, 200], JSON.stringify(scans));
+
+      const cancelled = await paymentState(expired);
+      assert.equal(cancelled.estado_pago, 'CANCELADO_TIMEOUT');
+      assert.equal(cancelled.codigo, 'CANCELADO_POR_NO_PAGO');
+      assert.equal((await request('/ventas/pedidos-menu?id_sucursal=1')).status, 200);
+      assert.deepEqual(await paymentState(expired), cancelled);
+      assert.deepEqual(await paymentState(partial), {
+        estado_pago: 'PENDIENTE_VALIDACION', codigo: 'PENDIENTE_PAGO',
+        cancelado_por_timeout_at: null, id_estado_pago_pedido: 8, pagado: 10, pendiente: 40
+      });
+      for (const id of [expired, partial]) {
+        assert.deepEqual(await registeredSale(id), []);
+        assert.deepEqual(await productMovements(id), []);
+      }
+    } finally {
+      await writer.query('ROLLBACK');
+      writer.release();
+      await sweepPool.end();
+    }
+  });
+
+  await t.test('un fallo al persistir el vencimiento revierte ambos estados en el listado', async () => {
+    const expired = await postProducts('pm-lnd04ir-vencimiento-rollback');
+    await expire(expired);
+    const initial = await paymentState(expired);
+    await query(`
+      CREATE FUNCTION fail_expired_pending_order() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.estado_pago = 'CANCELADO_TIMEOUT' THEN RAISE EXCEPTION 'fallo de vencimiento sintético'; END IF;
+        RETURN NEW;
+      END;
+      $$;
+      CREATE TRIGGER fail_expired_pending_order BEFORE UPDATE OF estado_pago ON pedidos
+      FOR EACH ROW EXECUTE FUNCTION fail_expired_pending_order();
+    `);
+    try {
+      assert.equal((await request('/ventas/pedidos-menu?id_sucursal=1')).status, 500);
+      assert.deepEqual(await paymentState(expired), initial);
+    } finally {
+      await query('DROP TRIGGER fail_expired_pending_order ON pedidos');
+    }
+    assert.equal((await request('/ventas/pedidos-menu?id_sucursal=1')).status, 200);
+    assert.equal((await paymentState(expired)).codigo, 'CANCELADO_POR_NO_PAGO');
+    assert.deepEqual(await registeredSale(expired), []);
+    assert.deepEqual(await productMovements(expired), []);
+  });
+
+  await t.test('cobro consolidado con PENDIENTE_PAGO revierte fallos y factura una vez ante concurrencia y reintentos', async () => {
+    const account = await createAccountFixture();
+    const orders = [];
+    for (const suffix of ['uno', 'dos']) {
+      orders.push(await postProducts('pm-lnd04ir-cuenta-' + suffix, { total: 25, items: [product(1)] }));
+    }
+    await query(`UPDATE pedidos SET origen_pedido='CAJA',estado_pago='PENDIENTE_PAGO'
+      WHERE id_pedido=ANY($1::int[])`, [orders]);
+    await query(`UPDATE detalle_pedido SET configuracion_menu=jsonb_set(
+      COALESCE(configuracion_menu,'{}'::jsonb),'{cuenta_snapshot}',
+      jsonb_build_object('nombre_item','Papas','precio_unitario',25))
+      WHERE id_pedido=ANY($1::int[])`, [orders]);
+    await query('UPDATE pedidos SET id_cuenta_abierta=$2 WHERE id_pedido=ANY($1::int[])', [orders, account]);
+    const initialStock = await stock();
+    const cobrar = (key) => postJson('/ventas/cuentas-abiertas/' + account + '/cobrar',
+      { id_sucursal: 1, id_sesion_caja: 1, version: 1, id_metodo_pago: 1, monto_recibido: 50 },
+      { 'idempotency-key': key });
+    const bills = async () => (await query(`
+      SELECT f.id_factura,c.monto::float8 AS monto FROM facturas f
+      LEFT JOIN facturas_cobros c USING (id_factura) WHERE f.id_cuenta_abierta=$1`, [account])).rows;
+    const key = 'pm-lnd04ir-cuenta-cobro';
+    let injected = false;
+    const failed = await hooks.run({
+      before(sql) {
+        if (/UPDATE public\.cuentas_abiertas\s+SET estado='CERRADA'/.test(sql)) {
+          injected = true;
+          throw new Error('fallo de cobro sintético');
+        }
+      }
+    }, () => cobrar(key));
+    assert.equal(failed.status, 500, JSON.stringify(failed.body));
+    assert.ok(injected, 'Debe fallar después de crear la factura y actualizar los pagos');
+    assert.deepEqual(await bills(), []);
+    for (const id of orders) assert.equal((await paymentState(id)).codigo, 'PENDIENTE_PAGO');
+
+    const concurrent = await Promise.all([cobrar(key), cobrar(key + '-concurrente')]);
+    assert.deepEqual(concurrent.map(({ status }) => status).sort(), [201, 409], JSON.stringify(concurrent));
+    const winner = concurrent.findIndex(({ status }) => status === 201);
+    const invoice = concurrent[winner].body.id_factura;
+    const winningKey = winner === 0 ? key : key + '-concurrente';
+    const losingKey = winner === 0 ? key + '-concurrente' : key;
+    assert.match(concurrent[1 - winner].body.code, /^(CUENTA_CERRADA|VENTAS_CAJAS_CONCURRENT_OPERATION_RETRY)$/);
+    const losingRetry = await cobrar(losingKey);
+    assert.equal(losingRetry.status, 409);
+    assert.equal(losingRetry.body.code, 'CUENTA_CERRADA');
+    const replay = await cobrar(winningKey);
+    assert.equal(replay.status, 201);
+    assert.equal(replay.body.id_factura, invoice);
+    assert.deepEqual(await bills(), [{ id_factura: invoice, monto: 50 }]);
+    assert.equal((await query('SELECT estado FROM cuentas_abiertas WHERE id_cuenta_abierta=$1', [account])).rows[0].estado, 'CERRADA');
+    for (const id of orders) {
+      assert.equal((await paymentState(id)).codigo, 'PAGADO_CONFIRMADO');
+      assert.deepEqual(await productMovements(id), []);
+    }
+    assert.equal(await stock(), initialStock);
   });
 
   await t.test('Caja envía una receta MENU recién pagada a Cocina y el replay no descuenta', async () => {

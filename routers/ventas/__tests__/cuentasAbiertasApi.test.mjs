@@ -166,7 +166,7 @@ const createInertDb = () => {
       assert.equal(captureHistoricalSnapshot, true);
       const idPedido = state.nextOrder++;
       state.orders.push({ id_pedido: idPedido, total: pedidoPendiente.total,
-        monto_pagado: '0.00', monto_pendiente: pedidoPendiente.total, estado_pago: 'PENDIENTE',
+        monto_pagado: '0.00', monto_pendiente: pedidoPendiente.total, estado_pago: 'PENDIENTE_PAGO',
         fecha_hora_pedido: '2026-12-06 10:00:00', details: [{ id_detalle_pedido: idPedido,
           sub_total_pedido: pedidoPendiente.total, total_pedido: pedidoPendiente.total,
           nombre_item: pedidoPendiente.pedido_lines[0]?.nombre || 'Producto histórico',
