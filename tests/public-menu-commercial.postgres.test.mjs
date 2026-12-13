@@ -63,9 +63,9 @@ const schema = `
   CREATE TABLE cat_pedidos_estados_pago (id_estado_pago_pedido int PRIMARY KEY,codigo text,estado bool);
   CREATE TABLE cat_delivery_estados (id_estado_delivery int,codigo text,estado bool);
   CREATE TABLE pedidos (id_pedido serial PRIMARY KEY,fecha_hora_pedido timestamp,validacion_pago_vence_at timestamp,
-    visible_en_cocina_at timestamp,descripcion_pedido text,descripcion_envio text,sub_total numeric,isv numeric,total numeric,
+    cancelado_por_timeout_at timestamp,visible_en_cocina_at timestamp,descripcion_pedido text,descripcion_envio text,sub_total numeric,isv numeric,total numeric,
     id_estado_pedido int,id_sucursal int,id_cliente int,id_usuario int,origen_pedido text,estado_pago text,tipo_entrega text,
-    canal text,pago_confirmado_at timestamp);
+    canal text,pago_confirmado_at timestamp,id_cuenta_abierta bigint);
   CREATE TABLE pedidos_contacto (id_pedido int REFERENCES pedidos,nombre_contacto text,telefono_contacto text,telefono_normalizado text,correo text);
   CREATE TABLE pedidos_contexto (id_pedido int REFERENCES pedidos,id_canal_pedido int,id_modalidad_entrega int,observacion_contexto text);
   CREATE TABLE pedidos_pago_control (id_pedido_pago_control serial PRIMARY KEY,id_pedido int REFERENCES pedidos,
@@ -128,8 +128,12 @@ const salesSchema = `
   CREATE TABLE ventas_idempotency_keys (idempotency_key text PRIMARY KEY,operation text,request_hash text,id_usuario int,id_sucursal int,
     id_sesion_caja bigint,id_pedido int,id_factura int,status text,http_status int,response_body jsonb,error_code text,updated_at timestamp);
   CREATE TABLE ventas_cuenta_divisiones (id_cuenta_division serial PRIMARY KEY,id_pedido int,orden int,estado text,
+    etiqueta text,subtotal_base numeric,subtotal_extras numeric,descuento_total numeric,isv_total numeric,
     total numeric,monto_pagado numeric,monto_pendiente numeric,id_factura int,fecha_actualizacion timestamp);
-  CREATE TABLE ventas_cuenta_division_items (id_cuenta_division_item serial PRIMARY KEY,id_cuenta_division int,id_detalle_pedido int);
+  CREATE TABLE ventas_cuenta_division_items (id_cuenta_division_item serial PRIMARY KEY,id_cuenta_division int,
+    id_detalle_factura int,id_detalle_pedido int,tipo_item text,id_producto int,id_receta int,nombre_item_snapshot text,
+    cantidad numeric,precio_unitario numeric,subtotal_base numeric,subtotal_extras numeric,descuento_total numeric,
+    isv_total numeric,total_linea numeric,extras_snapshot jsonb,complementos_snapshot jsonb,origen_snapshot jsonb);
   CREATE TABLE facturas (id_factura serial PRIMARY KEY,id_caja bigint,id_pedido int,id_sucursal int,id_usuario int,id_cliente int,
     codigo_venta text,fecha_operacion date,efectivo_entregado numeric,cambio numeric,fecha_hora_facturacion timestamp,
     isv_15 numeric,isv_18 numeric,id_sesion_caja bigint,id_config_facturacion int,id_rango_cai int,numero_factura_fiscal text,facturacion_snapshot jsonb);
@@ -835,6 +839,101 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     return created.body.data.id_pedido;
   };
 
+  await t.test('el vencimiento del menú respeta los diez minutos en sesiones UTC, Honduras y Asia', async () => {
+    for (const timezone of ['UTC', 'America/Tegucigalpa', 'Asia/Tokyo']) {
+      const sessionPool = new pg.Pool({ ...connection, options: `-c timezone=${timezone}` });
+      try {
+        await hooks.run({ pool: sessionPool }, async () => {
+          const key = 'pm-g-timezone-' + timezone.replace('/', '-');
+          const fresh = await postProducts(key + '-nuevo');
+          const expired = await postProducts(key + '-vencido');
+          const { rows: [deadline] } = await query(`
+            SELECT EXTRACT(EPOCH FROM (validacion_pago_vence_at-fecha_hora_pedido))::int AS segundos
+            FROM pedidos WHERE id_pedido=$1`, [fresh]);
+          assert.equal(deadline.segundos, 600);
+          await query(`UPDATE pedidos SET validacion_pago_vence_at =
+            (NOW() AT TIME ZONE 'America/Tegucigalpa') - interval '1 minute' WHERE id_pedido=$1`, [expired]);
+
+          const confirmed = await confirmPayment(fresh);
+          assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+          assert.equal((await query('SELECT estado_pago FROM pedidos WHERE id_pedido=$1', [expired])).rows[0].estado_pago, 'PENDIENTE_VALIDACION');
+          const rejected = await payAtRegister(expired, key + '-caja', { id_metodo_pago: 1, monto_recibido: 50 });
+          assert.equal(rejected.body.code, 'VENTAS_PEDIDO_PAGO_VENCIDO', JSON.stringify(rejected.body));
+          assert.deepEqual(await registeredSale(expired), []);
+          assert.equal((await confirmPayment(expired)).status, 409);
+          const { rows: [cancelled] } = await query(`
+            SELECT estado_pago,
+              abs(EXTRACT(EPOCH FROM (cancelado_por_timeout_at - (NOW() AT TIME ZONE 'America/Tegucigalpa')))) < 10 AS local
+            FROM pedidos WHERE id_pedido=$1`, [expired]);
+          assert.deepEqual(cancelled, { estado_pago: 'CANCELADO_TIMEOUT', local: true });
+        });
+      } finally {
+        await sessionPool.end();
+      }
+    }
+  });
+
+  await t.test('un pedido ligado a cuenta abierta conserva el cobro consolidado incluso si su plazo venció', async () => {
+    const key = 'pm-h-cuenta-abierta-plazo';
+    const id = await postProducts(key);
+    await query(`UPDATE pedidos SET id_cuenta_abierta = 99, validacion_pago_vence_at =
+      (NOW() AT TIME ZONE 'America/Tegucigalpa') - interval '1 minute' WHERE id_pedido=$1`, [id]);
+
+    const confirmed = await confirmPayment(id);
+    assert.equal(confirmed.status, 409, JSON.stringify(confirmed.body));
+    assert.equal(confirmed.body.code, 'CUENTA_COBRO_CONSOLIDADO_REQUERIDO');
+    const paid = await payAtRegister(id, key + '-caja', { id_metodo_pago: 1, monto_recibido: 50 });
+    assert.equal(paid.status, 409, JSON.stringify(paid.body));
+    assert.equal(paid.body.code, 'CUENTA_COBRO_CONSOLIDADO_REQUERIDO');
+    assert.deepEqual(await registeredSale(id), []);
+    assert.deepEqual(await productMovements(id), []);
+    const { rows: [order] } = await query(`SELECT estado_pago, cancelado_por_timeout_at, id_cuenta_abierta::int AS cuenta
+      FROM pedidos WHERE id_pedido = $1`, [id]);
+    assert.deepEqual(order, { estado_pago: 'PENDIENTE_VALIDACION', cancelado_por_timeout_at: null, cuenta: 99 });
+  });
+
+  await t.test('Caja envía una receta MENU recién pagada a Cocina y el replay no descuenta', async () => {
+    const key = 'pm-g-receta-caja';
+    const id = await postProducts(key, {
+      tipo_pedido: 'dine-in', total: 40.10,
+      items: [{ id_detalle_menu: 9, cantidad: 1, salsas_por_unidad: [{ id_salsa: 31, cantidad: 1 }] }]
+    });
+    const payment = { id_metodo_pago: 1, monto_recibido: 40.10, monto_confirmado: 40.10 };
+    const sale = await payAtRegister(id, key + '-caja', payment);
+    assert.equal(sale.status, 201, JSON.stringify(sale.body));
+    const { rows: [state] } = await query(`SELECT replace(ep.descripcion, ' ', '_') AS estado, p.visible_en_cocina_at IS NOT NULL AS visible
+      FROM pedidos p JOIN estados_pedido ep USING(id_estado_pedido) WHERE p.id_pedido=$1`, [id]);
+    assert.deepEqual(state, { estado: 'EN_COCINA', visible: true });
+    assert.deepEqual(await productMovements(id), []);
+    assert.equal((await prepare(id)).status, 200);
+    assert.equal((await prepare(id, 'LISTO_PARA_ENTREGA')).status, 200);
+    const movements = await productMovements(id);
+    assert.ok(movements.length > 0);
+    const replay = await payAtRegister(id, key + '-caja', payment);
+    assert.equal(replay.body.idempotent_replay, true);
+    assert.equal(replay.body.id_factura, sale.body.id_factura);
+    assert.deepEqual(await productMovements(id), movements);
+    const delivery = await request('/ventas/pedidos-menu/' + id + '/estado', { method: 'PUT', data: { estado_destino: 'COMPLETADO' } });
+    assert.equal(delivery.status, 200, JSON.stringify(delivery.body));
+  });
+
+  await t.test('el importe confirmado incorrecto revierte también las divisiones recién propuestas', async () => {
+    const key = 'pm-g-importe-dividido';
+    const id = await postProducts(key, { items: [product(1), { id_detalle_menu: 8, cantidad: 1 }] });
+    const items = (await productDetails(id)).map((id_detalle_pedido) => ({ id_detalle_pedido }));
+    const initial = await stock();
+    const rejected = await payAtRegister(id, key + '-caja', {
+      id_metodo_pago: 1, monto_recibido: 50, monto_confirmado: 25, cobrar_division_orden: 1,
+      cuenta_dividida: [{ etiqueta: 'Persona 1', orden: 1, items }]
+    });
+    assert.equal(rejected.status, 409, JSON.stringify(rejected.body));
+    assert.equal(rejected.body.code, 'VENTAS_MONTO_CONFIRMADO_CAMBIO');
+    assert.equal((await query('SELECT 1 FROM ventas_cuenta_divisiones WHERE id_pedido=$1', [id])).rowCount, 0);
+    assert.deepEqual(await registeredSale(id), []);
+    assert.deepEqual(await productMovements(id), []);
+    assert.equal(await stock(), initial);
+  });
+
   for (const [mode, options, payment] of [
     ['dine-in', { servicio: { mesa: '12' } }, { id_metodo_pago: 1, monto_recibido: 50 }],
     ['pickup', {}, { id_metodo_pago: 1, monto_recibido: 50 }],
@@ -899,6 +998,7 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     assert.equal(partial.body.monto_pendiente, 25);
     assert.deepEqual(await productMovements(id), []);
     assert.equal(await stock(), initial);
+    assert.equal((await query('SELECT validacion_pago_vence_at FROM pedidos WHERE id_pedido=$1', [id])).rows[0].validacion_pago_vence_at, null);
     const results = await Promise.all([
       payAtRegister(id, key + '-ultimo', splitPayment(last)),
       payAtRegister(id, key + '-ultimo', splitPayment(last))
@@ -909,6 +1009,9 @@ test('Confirmación comercial con PostgreSQL local aislado', { skip: !port || !p
     assert.equal(results.filter(({ body }) => body.idempotent_replay).length, 1);
     assert.equal(final.estado_pago, 'PAGADO_CONFIRMADO');
     assert.equal(final.monto_pendiente, 0);
+    const { rows: [state] } = await query(`SELECT replace(ep.descripcion, ' ', '_') AS estado, p.visible_en_cocina_at AS visible
+      FROM pedidos p JOIN estados_pedido ep USING(id_estado_pedido) WHERE p.id_pedido=$1`, [id]);
+    assert.deepEqual(state, { estado: 'LISTO_PARA_ENTREGA', visible: null });
     assert.equal((await payAtRegister(id, key + '-otra', splitPayment(last))).status, 409);
     assert.deepEqual((await registeredSale(id)).map(({ monto }) => monto), [25, 25]);
     assert.deepEqual((await productMovements(id)).map(({ id_detalle_pedido, cantidad }) => [id_detalle_pedido, cantidad]),
