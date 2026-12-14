@@ -168,7 +168,7 @@ export const buildPedidoKitchenPrintPayload = async (
         p.canal AS canal_pedido,
         p.tipo_entrega,
         p.total,
-        'PED-' || LPAD(p.id_pedido::text, 5, '0') AS numero_pedido,
+        'PED-' || LPAD(p.id_pedido::text, GREATEST(5,LENGTH(p.id_pedido::text)), '0') AS numero_pedido,
         s.nombre_sucursal,
         u.nombre_usuario AS nombre_usuario_pedido,
         u.nombre_usuario AS usuario_pedido,

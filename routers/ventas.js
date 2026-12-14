@@ -6703,7 +6703,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
       }
       params.push(`%${search}%`);
       const likeIndex = params.length;
-      searchOr.push(`('PED-' || LPAD(p.id_pedido::text, 5, '0')) ILIKE $${likeIndex}`);
+      searchOr.push(`('PED-' || LPAD(p.id_pedido::text, GREATEST(5,LENGTH(p.id_pedido::text)), '0')) ILIKE $${likeIndex}`);
       searchOr.push(`('VTA-' || LPAD(p.id_pedido::text, 5, '0')) ILIKE $${likeIndex}`);
       searchOr.push(`COALESCE(NULLIF(TRIM(f.codigo_venta), ''), '') ILIKE $${likeIndex}`);
       searchOr.push(`COALESCE(NULLIF(TRIM(f.codigo_venta), ''), 'VTA-' || LPAD(p.id_pedido::text, 5, '0')) ILIKE $${likeIndex}`);
@@ -6839,7 +6839,7 @@ router.get('/ventas/pedidos-menu', checkPermission(['VENTAS_VER']), async (req, 
           ${kdsVencidoSelect},
           COALESCE(NULLIF(TRIM(f.codigo_venta), ''), 'VTA-' || LPAD(p.id_pedido::text, 5, '0')) AS codigo_venta,
           COALESCE(NULLIF(TRIM(f.codigo_venta), ''), 'VTA-' || LPAD(p.id_pedido::text, 5, '0')) AS codigo_venta_operativo,
-          'PED-' || LPAD(p.id_pedido::text, 5, '0') AS codigo_pedido,
+          'PED-' || LPAD(p.id_pedido::text, GREATEST(5,LENGTH(p.id_pedido::text)), '0') AS codigo_pedido,
           s.nombre_sucursal,
           fc_info.metodo_pago,
           COALESCE(vcd_info.divisiones_count, 0)::int AS cuenta_dividida_divisiones,
@@ -8042,7 +8042,7 @@ async function listarPedidosPendientesPago(req, res) {
       }
       params.push('%' + search + '%');
       const likeIndex = params.length;
-      searchOr.push("('PED-' || LPAD(p.id_pedido::text, 5, '0')) ILIKE $" + likeIndex);
+      searchOr.push("('PED-' || LPAD(p.id_pedido::text, GREATEST(5,LENGTH(p.id_pedido::text)), '0')) ILIKE $" + likeIndex);
       searchOr.push("('VTA-' || LPAD(p.id_pedido::text, 5, '0')) ILIKE $" + likeIndex);
       searchOr.push("COALESCE(NULLIF(TRIM(f.codigo_venta), ''), 'VTA-' || LPAD(p.id_pedido::text, 5, '0')) ILIKE $" + likeIndex);
       searchOr.push("COALESCE(pc.nombre_contacto, '') ILIKE $" + likeIndex);
@@ -8179,7 +8179,7 @@ async function listarPedidosPendientesPago(req, res) {
       `
         SELECT
           p.id_pedido,
-          'PED-' || LPAD(p.id_pedido::text, 5, '0') AS codigo_pedido,
+          'PED-' || LPAD(p.id_pedido::text, GREATEST(5,LENGTH(p.id_pedido::text)), '0') AS codigo_pedido,
           COALESCE(NULLIF(TRIM(f.codigo_venta), ''), 'VTA-' || LPAD(p.id_pedido::text, 5, '0')) AS codigo_venta_operativo,
           COALESCE(NULLIF(TRIM(f.codigo_venta), ''), 'VTA-' || LPAD(p.id_pedido::text, 5, '0')) AS codigo_venta,
           f.id_factura,

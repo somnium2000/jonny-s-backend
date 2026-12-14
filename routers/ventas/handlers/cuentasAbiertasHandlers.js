@@ -171,7 +171,7 @@ const insertHistory = (client, { idCuenta, idSucursal, type, idPedido = null, id
 
 const readCuentaLines = async (client, deps, idCuenta) => {
   const result = await client.query(
-    `SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,5,'0') AS numero_pedido,
+    `SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,GREATEST(5,LENGTH(p.id_pedido::text)),'0') AS numero_pedido,
             p.fecha_hora_pedido,e.descripcion AS estado_preparacion,
             dp.id_detalle_pedido,dp.id_producto,dp.id_receta,dp.cantidad,dp.observacion,
             COALESCE(dp.configuracion_menu->'cuenta_snapshot'->>'nombre_item',
@@ -246,12 +246,12 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       const search = String(req.query?.q || '').trim().slice(0, 80);
       const orderCodeSearch = `EXISTS (SELECT 1 FROM public.pedidos ps
         WHERE ps.id_cuenta_abierta=ca.id_cuenta_abierta
-          AND POSITION(LOWER($5) IN LOWER('PED-' || LPAD(ps.id_pedido::text,5,'0')))>0)`;
+          AND POSITION(LOWER($5) IN LOWER('PED-' || LPAD(ps.id_pedido::text,GREATEST(5,LENGTH(ps.id_pedido::text)),'0')))>0)`;
       const result = await client.query(
         `SELECT ca.*, COALESCE(SUM(ppc.monto_total),0)::text AS total,
                 COALESCE(SUM(ppc.monto_pendiente),0)::text AS monto_pendiente,
                 COUNT(p.id_pedido)::int AS pedidos_count,
-                (SELECT 'PED-' || LPAD(first_order.id_pedido::text,5,'0')
+                (SELECT 'PED-' || LPAD(first_order.id_pedido::text,GREATEST(5,LENGTH(first_order.id_pedido::text)),'0')
                    FROM public.pedidos first_order WHERE first_order.id_cuenta_abierta=ca.id_cuenta_abierta
                   ORDER BY first_order.id_pedido LIMIT 1) AS numero_pedido_inicial,
                 f.id_factura, MAX(CONCAT_WS(' ', per.nombre, per.apellido)) AS nombre_cliente
@@ -276,7 +276,7 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
           WHERE ca.id_sucursal=$1 AND ($2='TODAS' OR ca.estado=$2)
             AND ($3='' OR POSITION(LOWER($3) IN LOWER(COALESCE(ca.referencia,'')))>0
               OR EXISTS (SELECT 1 FROM public.pedidos ps WHERE ps.id_cuenta_abierta=ca.id_cuenta_abierta
-                AND POSITION(LOWER($3) IN LOWER('PED-' || LPAD(ps.id_pedido::text,5,'0')))>0)
+                AND POSITION(LOWER($3) IN LOWER('PED-' || LPAD(ps.id_pedido::text,GREATEST(5,LENGTH(ps.id_pedido::text)),'0')))>0)
               OR POSITION(LOWER($3) IN LOWER(CONCAT_WS(' ',per.nombre,per.apellido)))>0)`,
         [idSucursal,estado,search]);
       const summary = await client.query(
@@ -385,12 +385,14 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       await loadContext(client,req,Number(account.id_sucursal));
       const [totals, orders, history, invoice, lines] = await Promise.all([
         readCuentaTotals(client,idCuenta),
-        client.query(`SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,5,'0') AS numero_pedido,
+        client.query(`SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,GREATEST(5,LENGTH(p.id_pedido::text)),'0') AS numero_pedido,
                              p.fecha_hora_pedido,p.total::text AS total,p.estado_pago,
                              e.descripcion AS estado_preparacion,
-                             ppc.monto_pendiente::text AS monto_pendiente
+                             ppc.monto_pendiente::text AS monto_pendiente,
+                             ep.codigo AS estado_pago_control,ep.nombre AS estado_pago_nombre
                         FROM public.pedidos p JOIN public.pedidos_pago_control ppc ON ppc.id_pedido=p.id_pedido
                         JOIN public.estados_pedido e ON e.id_estado_pedido=p.id_estado_pedido
+                        LEFT JOIN public.cat_pedidos_estados_pago ep ON ep.id_estado_pago_pedido=ppc.id_estado_pago_pedido
                        WHERE p.id_cuenta_abierta=$1 ORDER BY p.id_pedido`,[idCuenta]),
         client.query(`SELECT tipo_evento,id_pedido,id_factura,id_usuario,version,detalle,fecha_evento
                         FROM public.cuentas_abiertas_historial WHERE id_cuenta_abierta=$1 ORDER BY id_evento`,[idCuenta]),
