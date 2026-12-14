@@ -92,14 +92,26 @@ const createInertDb = () => {
             monto_pendiente: decimal(sum(rows.map((o) => o.monto_pendiente))) }]);
         }
         if (q.startsWith('SELECT ca.*, COALESCE(SUM(ppc.monto_total)')) {
+          assert.match(q, /LPAD\(ps\.id_pedido::text,5,'0'\)/);
           return result(state.accounts.filter((a) => a.id_sucursal === params[0])
             .map((a) => ({ ...a, total: decimal(sum(state.orders.filter((o) => o.id_cuenta_abierta === a.id_cuenta_abierta).map((o) => o.total))),
               monto_pendiente: decimal(sum(state.orders.filter((o) => o.id_cuenta_abierta === a.id_cuenta_abierta).map((o) => o.monto_pendiente))),
-              pedidos_count: state.orders.filter((o) => o.id_cuenta_abierta === a.id_cuenta_abierta).length }))); }
-        if (q.startsWith('SELECT COUNT(*)::int AS total FROM public.cuentas_abiertas')) return result([{ total: state.accounts.length }]);
-        if (q.startsWith('SELECT p.id_pedido,p.fecha_hora_pedido,e.descripcion AS estado_preparacion'))
+              pedidos_count: state.orders.filter((o) => o.id_cuenta_abierta === a.id_cuenta_abierta).length,
+              numero_pedido_inicial: `PED-${String(state.orders.find((o) => o.id_cuenta_abierta === a.id_cuenta_abierta)?.id_pedido || '').padStart(5, '0')}` }))); }
+        if (q.startsWith('SELECT COUNT(*)::int AS total FROM public.cuentas_abiertas')) {
+          assert.match(q, /LPAD\(ps\.id_pedido::text,5,'0'\)/);
+          return result([{ total: state.accounts.length }]);
+        }
+        if (q.startsWith('SELECT COUNT(*)::int AS cuentas_abiertas')) return result([{
+          cuentas_abiertas: state.accounts.filter((a) => a.estado === 'ABIERTA').length,
+          saldo_pendiente: decimal(sum(state.orders.filter((o) =>
+            state.accounts.some((a) => a.id_cuenta_abierta === o.id_cuenta_abierta && a.estado === 'ABIERTA'))
+            .map((o) => o.monto_pendiente)))
+        }]);
+        if (q.startsWith("SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,5,'0') AS numero_pedido"))
           return result(state.orders.filter((o) => o.id_cuenta_abierta === params[0]).flatMap((o) => o.details.map((d) => ({
-            id_pedido: o.id_pedido, fecha_hora_pedido: o.fecha_hora_pedido,
+            id_pedido: o.id_pedido, numero_pedido: `PED-${String(o.id_pedido).padStart(5, '0')}`,
+            fecha_hora_pedido: o.fecha_hora_pedido,
             estado_preparacion: 'EN_PREPARACION', id_detalle_pedido: d.id_detalle_pedido, cantidad: 1,
             nombre_item: d.nombre_item, precio_unitario: d.precio_unitario,
             descuento: '0.00', subtotal: d.total_pedido, total: d.total_pedido }))));
@@ -107,9 +119,10 @@ const createInertDb = () => {
           const rows = state.orders.filter((o) => o.id_cuenta_abierta === params[0]);
           return result([{ subtotal: decimal(sum(rows.map((o) => o.total))), impuestos: '0.00', descuentos: '0.00' }]);
         }
-        if (q.startsWith('SELECT p.id_pedido,p.fecha_hora_pedido'))
+        if (q.startsWith("SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,5,'0') AS numero_pedido"))
           return result(state.orders.filter((o) => o.id_cuenta_abierta === params[0]).map((o) => ({
-            id_pedido: o.id_pedido, fecha_hora_pedido: o.fecha_hora_pedido, total: o.total,
+            id_pedido: o.id_pedido, numero_pedido: `PED-${String(o.id_pedido).padStart(5, '0')}`,
+            fecha_hora_pedido: o.fecha_hora_pedido, total: o.total,
             estado_pago: o.estado_pago, monto_pendiente: o.monto_pendiente })));
         if (q.startsWith('SELECT tipo_evento,id_pedido,id_factura')) return result(state.history.filter((h) => h.id_cuenta_abierta === params[0]));
         if (q.startsWith('SELECT id_factura,codigo_venta FROM public.facturas')) return result(state.invoices.filter((f) => f.id_cuenta_abierta === params[0]));
@@ -275,7 +288,10 @@ test('inert HTTP: abrir, agregar dos consumos, precuenta, rollback, cobrar con c
   assert.equal((await request('/ventas/cuentas-abiertas', { method:'POST',body:openBody,key:'open-1',actor:2 })).body.code,
     'CUENTA_IDEMPOTENCY_CONFLICT');
   assert.equal(db.state.operations.length, 1);
-  assert.equal((await request('/ventas/cuentas-abiertas?id_sucursal=1')).body.items[0].id_cuenta_abierta, 100);
+  const listed = await request('/ventas/cuentas-abiertas?id_sucursal=1');
+  assert.equal(listed.body.items[0].id_cuenta_abierta, 100);
+  assert.equal(listed.body.items[0].numero_pedido_inicial, 'PED-00900');
+  assert.deepEqual(listed.body.summary, { cuentas_abiertas: 1, saldo_pendiente: '10.00' });
   const add = async (version, price, key) => request('/ventas/cuentas-abiertas/100/consumos', {
     method: 'POST', body: { id_sucursal: 1, id_sesion_caja: 1, version, items: [{ precio: price }] }, key
   });
@@ -288,6 +304,12 @@ test('inert HTTP: abrir, agregar dos consumos, precuenta, rollback, cobrar con c
   const secondAddition = await add(2, '30.00', 'add-2');
   assert.equal(secondAddition.body.total, '60.00');
   assert.equal(secondAddition.body.id_pedido, 902);
+  const byLaterCode = await request('/ventas/cuentas-abiertas?id_sucursal=1&q=PED-00901');
+  assert.equal(byLaterCode.body.items[0].numero_pedido_inicial, 'PED-00900');
+  assert.equal(byLaterCode.body.summary.saldo_pendiente, '60.00');
+  const accountDetail = await request('/ventas/cuentas-abiertas/100');
+  assert.equal(accountDetail.body.numero_pedido_inicial, 'PED-00900');
+  assert.deepEqual(accountDetail.body.pedidos.map((row) => row.numero_pedido), ['PED-00900','PED-00901','PED-00902']);
   assert.equal(db.stats().salsaSnapshots, 3);
   assert.equal((await add(1, '99.00', 'stale')).body.code, 'CUENTA_VERSION_CONFLICT');
   const precuenta = await request('/ventas/cuentas-abiertas/100/precuenta');

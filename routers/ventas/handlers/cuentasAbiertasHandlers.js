@@ -56,7 +56,8 @@ const accountDto = (row, totals = null) => ({
   id_factura: row.id_factura ? Number(row.id_factura) : null,
   total: row.estado === 'CERRADA' ? row.total_cierre : (totals?.total ?? '0.00'),
   monto_pendiente: row.estado === 'CERRADA' ? '0.00' : (totals?.monto_pendiente ?? '0.00'),
-  pedidos_count: totals ? Number(totals.pedidos_count) : undefined
+  pedidos_count: totals ? Number(totals.pedidos_count) : undefined,
+  numero_pedido_inicial: row.numero_pedido_inicial || null
 });
 
 const loadContext = async (client, req, idSucursal) => {
@@ -170,7 +171,8 @@ const insertHistory = (client, { idCuenta, idSucursal, type, idPedido = null, id
 
 const readCuentaLines = async (client, deps, idCuenta) => {
   const result = await client.query(
-    `SELECT p.id_pedido,p.fecha_hora_pedido,e.descripcion AS estado_preparacion,
+    `SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,5,'0') AS numero_pedido,
+            p.fecha_hora_pedido,e.descripcion AS estado_preparacion,
             dp.id_detalle_pedido,dp.id_producto,dp.id_receta,dp.cantidad,dp.observacion,
             COALESCE(dp.configuracion_menu->'cuenta_snapshot'->>'nombre_item',
               'Item historico #' || dp.id_detalle_pedido::text) AS nombre_item,
@@ -242,10 +244,16 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       const pageSize = req.query?.page_size === undefined ? 20 : parseId(req.query.page_size);
       if (!page || !pageSize || pageSize > 50) reject(400, 'CUENTA_PAGINACION_INVALIDA', 'page y page_size deben ser positivos; maximo 50.');
       const search = String(req.query?.q || '').trim().slice(0, 80);
+      const orderCodeSearch = `EXISTS (SELECT 1 FROM public.pedidos ps
+        WHERE ps.id_cuenta_abierta=ca.id_cuenta_abierta
+          AND POSITION(LOWER($5) IN LOWER('PED-' || LPAD(ps.id_pedido::text,5,'0')))>0)`;
       const result = await client.query(
         `SELECT ca.*, COALESCE(SUM(ppc.monto_total),0)::text AS total,
                 COALESCE(SUM(ppc.monto_pendiente),0)::text AS monto_pendiente,
                 COUNT(p.id_pedido)::int AS pedidos_count,
+                (SELECT 'PED-' || LPAD(first_order.id_pedido::text,5,'0')
+                   FROM public.pedidos first_order WHERE first_order.id_cuenta_abierta=ca.id_cuenta_abierta
+                  ORDER BY first_order.id_pedido LIMIT 1) AS numero_pedido_inicial,
                 f.id_factura, MAX(CONCAT_WS(' ', per.nombre, per.apellido)) AS nombre_cliente
            FROM public.cuentas_abiertas ca
            LEFT JOIN public.pedidos p ON p.id_cuenta_abierta=ca.id_cuenta_abierta
@@ -255,7 +263,7 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
            LEFT JOIN public.personas per ON per.id_persona=c.id_persona
           WHERE ca.id_sucursal=$1 AND ($2='TODAS' OR ca.estado=$2)
             AND ($5='' OR POSITION(LOWER($5) IN LOWER(COALESCE(ca.referencia,'')))>0
-              OR POSITION($5 IN ca.id_cuenta_abierta::text)>0
+              OR ${orderCodeSearch}
               OR POSITION(LOWER($5) IN LOWER(CONCAT_WS(' ',per.nombre,per.apellido)))>0)
           GROUP BY ca.id_cuenta_abierta,f.id_factura
           ORDER BY ca.fecha_apertura DESC,ca.id_cuenta_abierta DESC LIMIT $3 OFFSET $4`,
@@ -267,11 +275,23 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
            LEFT JOIN public.personas per ON per.id_persona=c.id_persona
           WHERE ca.id_sucursal=$1 AND ($2='TODAS' OR ca.estado=$2)
             AND ($3='' OR POSITION(LOWER($3) IN LOWER(COALESCE(ca.referencia,'')))>0
-              OR POSITION($3 IN ca.id_cuenta_abierta::text)>0
+              OR EXISTS (SELECT 1 FROM public.pedidos ps WHERE ps.id_cuenta_abierta=ca.id_cuenta_abierta
+                AND POSITION(LOWER($3) IN LOWER('PED-' || LPAD(ps.id_pedido::text,5,'0')))>0)
               OR POSITION(LOWER($3) IN LOWER(CONCAT_WS(' ',per.nombre,per.apellido)))>0)`,
         [idSucursal,estado,search]);
+      const summary = await client.query(
+        `SELECT COUNT(*)::int AS cuentas_abiertas,
+                COALESCE(SUM(account_balance.saldo),0)::text AS saldo_pendiente
+           FROM public.cuentas_abiertas ca
+           LEFT JOIN LATERAL (
+             SELECT COALESCE(SUM(ppc.monto_pendiente),0) AS saldo
+               FROM public.pedidos p JOIN public.pedidos_pago_control ppc ON ppc.id_pedido=p.id_pedido
+              WHERE p.id_cuenta_abierta=ca.id_cuenta_abierta
+           ) account_balance ON true
+          WHERE ca.id_sucursal=$1 AND ca.estado='ABIERTA'`, [idSucursal]);
       return { body: { items: result.rows.map((row) => accountDto(row, row)),
-        page, page_size: pageSize, total: count.rows[0].total } };
+        page, page_size: pageSize, total: count.rows[0].total,
+        summary: summary.rows[0] } };
     }, { transaction: true, readOnly: true });
   });
 
@@ -345,7 +365,9 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
               JOIN public.descuentos d ON d.id_descuento=dp.id_descuento
              WHERE p.id_cuenta_abierta=$1) AS descuentos`,[idCuenta]);
       const ids = [...new Set(lines.map((row)=>Number(row.id_pedido)))];
-      return { body: { ...accountDto(account,totals), pedidos:ids, items: lines,
+      return { body: { ...accountDto({ ...account,
+          numero_pedido_inicial: ids[0] ? `PED-${String(ids[0]).padStart(5, '0')}` : null },totals),
+        pedidos:ids, items: lines,
         subtotal:amounts.rows[0].subtotal,descuentos:amounts.rows[0].descuentos,
         impuestos:amounts.rows[0].impuestos,total:totals.total,
         monto_pendiente:totals.monto_pendiente,leyenda:'Precuenta no fiscal' } };
@@ -363,7 +385,8 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       await loadContext(client,req,Number(account.id_sucursal));
       const [totals, orders, history, invoice, lines] = await Promise.all([
         readCuentaTotals(client,idCuenta),
-        client.query(`SELECT p.id_pedido,p.fecha_hora_pedido,p.total::text AS total,p.estado_pago,
+        client.query(`SELECT p.id_pedido,'PED-' || LPAD(p.id_pedido::text,5,'0') AS numero_pedido,
+                             p.fecha_hora_pedido,p.total::text AS total,p.estado_pago,
                              e.descripcion AS estado_preparacion,
                              ppc.monto_pendiente::text AS monto_pendiente
                         FROM public.pedidos p JOIN public.pedidos_pago_control ppc ON ppc.id_pedido=p.id_pedido
@@ -374,7 +397,8 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
         client.query(`SELECT id_factura,codigo_venta FROM public.facturas WHERE id_cuenta_abierta=$1`,[idCuenta]),
         readCuentaLines(client,deps,idCuenta)
       ]);
-      return { body: { ...accountDto({ ...account,id_factura:invoice.rows[0]?.id_factura },totals),
+      return { body: { ...accountDto({ ...account,id_factura:invoice.rows[0]?.id_factura,
+          numero_pedido_inicial: orders.rows[0]?.numero_pedido },totals),
         pedidos:orders.rows.map((row) => ({ ...row, items: lines.filter((line) => Number(line.id_pedido) === Number(row.id_pedido)) })),
         historial:history.rows,codigo_venta:invoice.rows[0]?.codigo_venta || null } };
     }, { transaction: true, readOnly: true });
