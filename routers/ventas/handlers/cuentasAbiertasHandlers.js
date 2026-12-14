@@ -455,19 +455,47 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       await deps.lockCajaFinancialSession(client,session.data.id_sesion_caja);
       const caja=await deps.validateCajaSessionOpenForFinancialWrite({client,idSesionCaja:session.data.id_sesion_caja,
         idCaja:session.data.id_caja,idSucursal,idUsuario});
-      const method=await deps.resolveMetodoPagoRegistroPedido(client,{idMetodoPago:req.body?.id_metodo_pago});
-      if(!method) reject(400,'CUENTA_METODO_INVALIDO','El metodo de pago no esta disponible.');
-      const isCash=deps.parseBooleanish(method.afecta_efectivo);
-      const reference=deps.normalizePedidoTextNoSlice(req.body?.referencia_pago ?? req.body?.referencia);
-      if (reference && reference.length > 100) reject(400,'CUENTA_REFERENCIA_LARGA','La referencia de pago supera 100 caracteres.');
-      if(!isCash && !reference) reject(400,'CUENTA_REFERENCIA_REQUERIDA','El pago requiere referencia.');
-      const receivedCents=isCash?parseCuentaMoneyCents(req.body?.monto_recibido):null;
-      if(isCash && (receivedCents===null || receivedCents<totalCents)) reject(400,'CUENTA_EFECTIVO_INSUFICIENTE','El efectivo recibido debe cubrir el total.');
-      if(isCash && receivedCents>9999999999n) reject(400,'CUENTA_EFECTIVO_FUERA_DE_RANGO','El efectivo recibido supera el limite de factura.');
-      if(!isCash && req.body?.monto_recibido!==undefined) reject(400,'CUENTA_EFECTIVO_NO_ADMITIDO','Este metodo no recibe efectivo.');
+      const splitRequested=req.body?.pagos_divididos!==undefined;
+      if(splitRequested && (req.body?.id_metodo_pago!==undefined || req.body?.monto_recibido!==undefined
+        || req.body?.referencia_pago!==undefined || req.body?.referencia!==undefined))
+        reject(400,'CUENTA_PAGOS_MEZCLADOS','Usa pagos divididos o un pago único.');
+      const rawPayments=splitRequested?req.body.pagos_divididos:[{
+        id_metodo_pago:req.body?.id_metodo_pago,monto:formatCuentaMoney(totalCents),
+        monto_recibido:req.body?.monto_recibido,referencia_pago:req.body?.referencia_pago ?? req.body?.referencia
+      }];
+      if(!Array.isArray(rawPayments) || (splitRequested && (rawPayments.length<2 || rawPayments.length>12)))
+        reject(400,'CUENTA_PAGOS_DIVIDIDOS_INVALIDOS','Se requieren entre 2 y 12 pagos divididos.');
+      const payments=[];
+      let appliedCents=0n, receivedCashCents=0n, changeCents=0n;
+      for(let index=0;index<rawPayments.length;index++){
+        const raw=rawPayments[index];
+        if(!raw || typeof raw!=='object' || Array.isArray(raw))
+          reject(400,'CUENTA_PAGO_INVALIDO','Cada pago debe ser un objeto.');
+        const amount=parseCuentaMoneyCents(raw.monto);
+        if(amount===null || amount<=0n || amount>totalCents)
+          reject(400,'CUENTA_MONTO_PAGO_INVALIDO','Cada pago debe tener un monto positivo dentro del saldo.');
+        const method=await deps.resolveMetodoPagoRegistroPedido(client,{idMetodoPago:raw.id_metodo_pago});
+        if(!method) reject(400,'CUENTA_METODO_INVALIDO','El metodo de pago no esta disponible.');
+        const isCash=deps.parseBooleanish(method.afecta_efectivo);
+        const reference=deps.normalizePedidoTextNoSlice(raw.referencia_pago ?? raw.referencia);
+        if(reference && reference.length>100) reject(400,'CUENTA_REFERENCIA_LARGA','La referencia de pago supera 100 caracteres.');
+        if(!isCash && !reference) reject(400,'CUENTA_REFERENCIA_REQUERIDA','El pago requiere referencia.');
+        const cash=isCash?parseCuentaMoneyCents(raw.monto_recibido):null;
+        if(isCash && (cash===null || cash<amount)) reject(400,'CUENTA_EFECTIVO_INSUFICIENTE','El efectivo recibido debe cubrir su pago.');
+        if(isCash && cash>9999999999n) reject(400,'CUENTA_EFECTIVO_FUERA_DE_RANGO','El efectivo recibido supera el limite de factura.');
+        if(!isCash && raw.monto_recibido!==undefined) reject(400,'CUENTA_EFECTIVO_NO_ADMITIDO','Este metodo no recibe efectivo.');
+        const etiqueta=splitRequested?deps.normalizePedidoTextNoSlice(raw.etiqueta):null;
+        if(etiqueta && etiqueta.length>80) reject(400,'CUENTA_ETIQUETA_LARGA','La etiqueta supera 80 caracteres.');
+        payments.push({method,amount,reference,cash,etiqueta:etiqueta||`Persona ${index+1}`});
+        appliedCents+=amount;
+        if(isCash){receivedCashCents+=cash;changeCents+=cash-amount;}
+      }
+      if(appliedCents!==totalCents) reject(400,'CUENTA_PAGOS_NO_CUADRAN','La suma de los pagos debe coincidir exactamente con el saldo.');
+      if(receivedCashCents>9999999999n || changeCents>9999999999n)
+        reject(400,'CUENTA_EFECTIVO_FUERA_DE_RANGO','El efectivo total supera el limite de factura.');
       const applied=formatCuentaMoney(totalCents);
-      const received=isCash?formatCuentaMoney(receivedCents):null;
-      const change=formatCuentaMoney(isCash?receivedCents-totalCents:0n);
+      const received=receivedCashCents>0n?formatCuentaMoney(receivedCashCents):null;
+      const change=formatCuentaMoney(changeCents);
       const paidCatalog=await client.query(
         `SELECT id_estado_pago_pedido FROM public.cat_pedidos_estados_pago
           WHERE UPPER(TRIM(codigo))='PAGADO_CONFIRMADO' AND COALESCE(estado,true)=true LIMIT 1`);
@@ -486,13 +514,14 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       const idFactura=Number(invoice.rows[0].id_factura);
       const config=await deps.obtenerConfigFacturacionParaVenta(client,idSucursal);
       await deps.aplicarSnapshotEnFactura(client,idFactura,config.snapshot,config.idConfig);
-      await client.query(
+      for(const payment of payments) await client.query(
         `INSERT INTO public.facturas_cobros
           (id_factura,id_sesion_caja,id_caja,id_sucursal,id_usuario_ejecutor,id_metodo_pago,monto,referencia,
            observacion,id_cuenta_division,fecha_cobro,fecha_creacion)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL,(NOW() AT TIME ZONE 'America/Tegucigalpa'),(NOW() AT TIME ZONE 'America/Tegucigalpa'))`,
-        [idFactura,idSesionCaja,Number(caja.id_caja),idSucursal,idUsuario,Number(method.id_metodo_pago),applied,
-         reference,deps.normalizePedidoText(req.body?.observacion_pago,200)]);
+        [idFactura,idSesionCaja,Number(caja.id_caja),idSucursal,idUsuario,Number(payment.method.id_metodo_pago),
+         formatCuentaMoney(payment.amount),payment.reference,
+         deps.normalizePedidoText(splitRequested?payment.etiqueta:req.body?.observacion_pago,200)]);
       const detail=await client.query(
         `SELECT dp.id_pedido,dp.id_detalle_pedido,dp.sub_total_pedido,dp.total_pedido,dp.id_producto,
                 dp.id_descuento,dp.id_receta,dp.cantidad,dp.observacion,dp.configuracion_menu,
@@ -552,10 +581,17 @@ export const registerCuentasAbiertasRoutes = (router, getDeps) => {
       const version=Number(updated.rows[0].version);
       await insertHistory(client,{idCuenta,idSucursal,type:'COBRO',idFactura,idUsuario,version,
         detail:{id_pedidos:ids,total_aplicado:applied,monto_recibido:received,cambio:change,
-          id_metodo_pago:Number(method.id_metodo_pago),referencia_pago:reference}});
+          ...(splitRequested?{pagos_divididos:payments.map((payment)=>({etiqueta:payment.etiqueta,
+            monto:formatCuentaMoney(payment.amount),id_metodo_pago:Number(payment.method.id_metodo_pago),
+            referencia_pago:payment.reference}))}:{id_metodo_pago:Number(payments[0].method.id_metodo_pago),
+            referencia_pago:payments[0].reference})}});
       await deps.reservePaidInvoiceAccumulation({client,idFactura});
       const responseBody={...accountDto({...updated.rows[0],id_factura:idFactura}),
-        id_factura:idFactura,codigo_venta:code.codigo,id_pedidos:ids,metodo_pago:method.codigo||null,
+        id_factura:idFactura,codigo_venta:code.codigo,id_pedidos:ids,
+        metodo_pago:splitRequested?'MIXTO':payments[0].method.codigo||null,
+        ...(splitRequested?{pagos_divididos:payments.map((payment)=>({etiqueta:payment.etiqueta,
+          monto:formatCuentaMoney(payment.amount),id_metodo_pago:Number(payment.method.id_metodo_pago),
+          metodo_pago:payment.method.codigo||null}))}:{}),
         monto_aplicado:applied,monto_recibido:received,cambio:change};
       await completeCuentaOperation(client,{idOperacion:operation.idOperacion,idCuentaAbierta:idCuenta,
         idFactura,httpStatus:201,responseBody});

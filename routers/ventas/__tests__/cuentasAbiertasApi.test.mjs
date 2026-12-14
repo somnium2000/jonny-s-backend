@@ -9,7 +9,7 @@ const result = (rows = []) => ({ rows, rowCount: rows.length });
 const sum = (values) => values.reduce((total, value) => total + (parseCuentaMoneyCents(value) || 0n), 0n);
 
 const createInertDb = () => {
-  const state = { accounts: [], orders: [], operations: [], history: [], invoices: [], invoiceExtras: [], nextAccount: 100,
+  const state = { accounts: [], orders: [], operations: [], history: [], invoices: [], invoiceExtras: [], cobros: [], nextAccount: 100,
     nextOrder: 900, nextInvoice: 700 };
   let failDetail = false;
   let cashSessionActive = true;
@@ -125,7 +125,10 @@ const createInertDb = () => {
           const invoice = { id_factura: state.nextInvoice++, id_cuenta_abierta: params[1], codigo_venta: params[5], detailsTotal: '0.00' };
           state.invoices.push(invoice); return result([{ id_factura: invoice.id_factura }]);
         }
-        if (q.startsWith('INSERT INTO public.facturas_cobros')) return result([{}]);
+        if (q.startsWith('INSERT INTO public.facturas_cobros')) {
+          state.cobros.push({ id_factura: params[0], id_metodo_pago: params[5], monto: params[6], referencia: params[7] });
+          return result([{}]);
+        }
         if (q.startsWith('SELECT dp.id_pedido,dp.id_detalle_pedido')) {
           assert.match(q, /cuenta_snapshot/);
           assert.doesNotMatch(q, /JOIN public\.productos|JOIN public\.recetas/);
@@ -401,6 +404,27 @@ test('inert HTTP: abrir, agregar dos consumos, precuenta, rollback, cobrar con c
   assert.equal(transferClosed.status,201);
   assert.equal(transferClosed.body.monto_aplicado,'8.00');
   assert.equal(transferClosed.body.monto_recibido,null);
+  const splitOpen=await request('/ventas/cuentas-abiertas', {method:'POST',
+    body:{...openBody,referencia:'Dividida',items:[{precio:'20.00'}]},key:'open-split'});
+  assert.equal(splitOpen.status,201);
+  const splitBody={id_sucursal:1,id_sesion_caja:1,version:1,pagos_divididos:[
+    {etiqueta:'Persona 1',id_metodo_pago:1,monto:'8.00',monto_recibido:'10.00'},
+    {etiqueta:'Persona 2',id_metodo_pago:2,monto:'12.00',referencia_pago:'TARJETA-SPLIT'}]};
+  const splitUrl='/ventas/cuentas-abiertas/103/cobrar';
+  assert.equal((await request(splitUrl,{method:'POST',body:{...splitBody,pagos_divididos:[
+    splitBody.pagos_divididos[0],{...splitBody.pagos_divididos[1],monto:'11.99'}]},key:'split-unbalanced'})).body.code,
+    'CUENTA_PAGOS_NO_CUADRAN');
+  assert.equal(db.state.invoices.length,3);
+  const splitClosed=await request(splitUrl,{method:'POST',body:splitBody,key:'split-close'});
+  assert.equal(splitClosed.status,201);
+  assert.equal(splitClosed.body.metodo_pago,'MIXTO');
+  assert.equal(splitClosed.body.monto_aplicado,'20.00');
+  assert.equal(splitClosed.body.monto_recibido,'10.00');
+  assert.equal(splitClosed.body.cambio,'2.00');
+  assert.deepEqual(db.state.cobros.filter((row)=>row.id_factura===splitClosed.body.id_factura)
+    .map((row)=>[row.id_metodo_pago,row.monto]),[[1,'8.00'],[2,'12.00']]);
+  assert.equal((await request(splitUrl,{method:'POST',body:splitBody,key:'split-close'})).body.idempotent_replay,true);
+  assert.equal(db.state.cobros.filter((row)=>row.id_factura===splitClosed.body.id_factura).length,2);
 });
 
 test('operation hash includes account URL, branch, actor, original session and payload', async () => {
