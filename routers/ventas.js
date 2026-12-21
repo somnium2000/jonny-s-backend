@@ -1,4 +1,5 @@
 import express from 'express';
+import { createVentasRecoveryHandler } from './ventas/handlers/ventasRecoveryHandler.js';
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import pool from '../config/db-connection.js';
@@ -601,12 +602,13 @@ const saveVentasIdempotencyFailure = async ({
         http_status = $2,
         error_code = $3,
         updated_at = now()
-      WHERE idempotency_key = $1
+      WHERE idempotency_key = $1 AND status = 'IN_PROGRESS' AND request_hash = $4
     `,
     [
       reservation.idempotencyKey,
       Number.isInteger(httpStatus) ? httpStatus : null,
-      errorCode || null
+      errorCode || null,
+      reservation.requestHash
     ]
   );
 };
@@ -7823,7 +7825,6 @@ router.post('/ventas/impresoras/dispositivo-deteccion', checkPermission(['VENTAS
 router.get('/ventas/qz/certificate', checkPermission(['VENTAS_IMPRIMIR', 'VENTAS_CREAR']), getQzCertificateHandler);
 router.post('/ventas/qz/sign', checkPermission(['VENTAS_IMPRIMIR', 'VENTAS_CREAR']), signQzRequestHandler);
 router.post('/ventas/:id/impresiones', checkPermission(['VENTAS_IMPRIMIR', 'VENTAS_CREAR']), createVentaPrintEventHandler);
-router.get('/ventas/:id', checkPermission(['VENTAS_VER']), getVentaByIdHandler);
 
 async function listarPedidosPendientesPago(req, res) {
   const parsePaginationInt = (value, defaultValue) => {
@@ -9009,82 +9010,12 @@ router.post('/ventas/pedidos-pendientes', checkPermission(['VENTAS_CREAR']), asy
     if (client) client.release();
   }
 });
-router.get('/ventas/idempotency-result', checkPermission(['VENTAS_CREAR']), async (req, res) => {
-  res.set('Cache-Control', 'private, no-store');
-  const validation = validatePedidoPendienteIdempotencyKeyHeader(req.headers?.['idempotency-key']);
-  if (!validation.ok) {
-    return res.status(400).json({ error: true, code: 'VENTAS_IDEMPOTENCY_KEY_INVALIDA', message: 'Idempotency-Key invalida.' });
-  }
-  const operation = String(req.query?.operation || '').trim();
-  const idSucursal = parseOptionalPositiveInt(req.query?.id_sucursal);
-  const idSesionCaja = parseOptionalPositiveInt(req.query?.id_sesion_caja);
-  const allowedOperations = new Set([
-    'POST /ventas',
-    'POST /ventas/pedidos-pendientes',
-    'POST /ventas/pedidos/:id/registrar-pago'
-  ]);
-  if (!allowedOperations.has(operation) || !idSucursal || !idSesionCaja) {
-    return res.status(400).json({ error: true, code: 'VENTAS_IDEMPOTENCY_SCOPE_INVALIDO', message: 'El scope de recuperacion es invalido.' });
-  }
+router.get('/ventas/idempotency-result', checkPermission(['VENTAS_CREAR']), createVentasRecoveryHandler({
+  pool, resolveRequestUserSucursalScope, resolveCajaSession, normalizePedidoText
+}));
 
-  const client = await pool.connect();
-  try {
-    const scope = await resolveRequestUserSucursalScope(req, client);
-    const idUsuario = parseOptionalPositiveInt(scope.idUsuario);
-    const session = await resolveCajaSession({
-      client,
-      idSucursal,
-      idUsuario,
-      idSesionCaja,
-      isSuperAdmin: Boolean(scope?.isSuperAdmin)
-    });
-    if (!idUsuario || !session.ok) return res.status(404).json({ status: 'NOT_FOUND' });
-
-    const result = await client.query(
-      `
-        SELECT vik.operation, vik.status, vik.http_status, vik.id_pedido, vik.id_factura,
-               vik.response_body
-        FROM public.ventas_idempotency_keys vik
-        LEFT JOIN public.facturas f ON f.id_factura = vik.id_factura
-        WHERE vik.idempotency_key = $1
-          AND vik.id_usuario = $2
-          AND vik.id_sucursal = $3
-          AND COALESCE(vik.id_sesion_caja, f.id_sesion_caja) = $4
-        LIMIT 1
-      `,
-      [validation.value, idUsuario, idSucursal, idSesionCaja]
-    );
-    const row = result.rows?.[0];
-    if (!row) return res.status(404).json({ status: 'NOT_FOUND' });
-    if (row.operation !== operation) return res.status(409).json({ status: 'CONFLICT' });
-    const storedStatus = String(row.status || '').trim().toUpperCase();
-    if (storedStatus === 'IN_PROGRESS') return res.json({ status: 'PROCESSING' });
-    if (storedStatus === 'FAILED') return res.json({ status: 'FAILED', http_status: row.http_status || null });
-    const body = isPlainObject(row.response_body) ? row.response_body : {};
-    return res.json({
-      status: 'SUCCESS',
-      id_pedido: parseOptionalPositiveInt(row.id_pedido ?? body.id_pedido) || null,
-      id_factura: parseOptionalPositiveInt(row.id_factura ?? body.id_factura) || null,
-      codigo_venta: normalizePedidoText(body.codigo_venta ?? body.numero_venta, 80),
-      http_status: Number(row.http_status || 200),
-      response_body: {
-        id_pedido: parseOptionalPositiveInt(body.id_pedido) || null,
-        id_factura: parseOptionalPositiveInt(body.id_factura) || null,
-        codigo_venta: normalizePedidoText(body.codigo_venta ?? body.numero_venta, 80),
-        estado_pago: normalizePedidoText(body.estado_pago, 40),
-        id_cuenta_division: parseOptionalPositiveInt(body.id_cuenta_division) || null,
-        monto_pagado: Number.isFinite(Number(body.monto_pagado)) ? Number(body.monto_pagado) : null,
-        monto_pendiente: Number.isFinite(Number(body.monto_pendiente)) ? Number(body.monto_pendiente) : null,
-        id_sesion_caja: parseOptionalPositiveInt(body.id_sesion_caja) || idSesionCaja
-      }
-    });
-  } catch (err) {
-    console.error('Error consultando resultado idempotente financiero:', { code: err?.code || null });
-    return res.status(500).json({ error: true, message: 'No se pudo consultar el resultado de la operacion.' });
-  } finally {
-    client.release();
-  }
-});
+// Las consultas por nombre deben resolverse antes del parámetro :id.
+router.get('/ventas/:id', checkPermission(['VENTAS_VER']), getVentaByIdHandler);
 
 router.post('/ventas/pedidos/:id/registrar-pago', checkPermission(['VENTAS_CREAR']), async (req, res) => {
   const ventasPerf = createVentasPerfTracker();
